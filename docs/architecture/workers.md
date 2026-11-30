@@ -126,8 +126,8 @@ Authorization: Bearer $JINGJING_RUN_TOKEN
 
 选择逻辑是纯函数（`worker-routing.js`），不认识任何具体的 Worker id，只看 manifest 声明：
 
-- `workerCatalog()` 给出每个 Worker 的能力、开销、别名、可用性（`detect()` 检测本机命令；`which` 结果缓存 30 秒，点「检测」时清空）；
-- `pickWorker()` 按 点名 > 流程 > 规则 > 模型 > 能力 > 硬能力 > 兜底 选；偏好开销低、内置优先、id 排序；
+- `workerCatalog({ load })` 给出每个 Worker 的能力、开销、别名、可用性（`detect()` 检测本机命令；`which` 结果缓存 30 秒，点「检测」时清空），带上 `load` 时还给出它现在忙不忙（来自调度器的 `workerLoad()`）；
+- `pickWorker()` 按 点名 > 流程 > 规则 > 模型 > 能力 > 硬能力 > 兜底 选；偏好开销低、内置优先；开销和来源都一样时，挑现在空闲的那个（一样空轮给最久没接活的），最后才按 id 保证稳定；
 - 分配规则（`worker_rules`，`worker-rules.js`）按文本、来源、事件类型、工作区匹配；
 - 能力目录在 `src/capabilities.json`，`hostTool` 类能力在没有 Worker 显式声明时由有 `shell` 能力的 Worker 承担。
 

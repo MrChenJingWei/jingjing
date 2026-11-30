@@ -57,7 +57,7 @@
 
 发版与升级流程见 [docs/RELEASING.md](docs/RELEASING.md)（`npm run release -- 0.7.1 --notes "..."`）。
 
-路由与派活顺序（点名 / 流程 / 规则 / 模型 / 能力 / 兜底）见 [docs/architecture/router.md](docs/architecture/router.md#选-worker)。
+路由与派活顺序（点名 / 流程 / 规则 / 模型 / 能力 / 兜底；同开销的 Worker 之间按空闲度，claude 满了下一个编码任务直接落到 deepseek）见 [docs/architecture/router.md](docs/architecture/router.md#选-worker)。
 
 ---
 

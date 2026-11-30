@@ -285,7 +285,7 @@ function routerTools(workers, flows, capabilities = []) {
  * 返回 { decision, reply }；模型不支持工具调用时抛错，由调用方退回两步判断。
  */
 async function routeWithTools(clean, { sessionId, history, settings }) {
-  const workers = workerCatalog({ onlyAvailable: true });
+  const workers = workerCatalog({ onlyAvailable: true, load: scheduler.workerLoad() });
   const flows = workflows.catalog();
   const capabilities = capabilityCatalog(settings);
   const system = [
@@ -360,7 +360,7 @@ export async function handleMessage(text, { sessionId = MAIN_SESSION, source = '
     }
     decision ||= await classify(clean, {
       history: priorMessages,
-      workers: workerCatalog({ onlyAvailable: true }),
+      workers: workerCatalog({ onlyAvailable: true, load: scheduler.workerLoad() }),
       workflows: workflows.catalog()
     });
   }
@@ -434,7 +434,8 @@ export async function handleMessage(text, { sessionId = MAIN_SESSION, source = '
       || mentionedWorkspace(clean, settings)
       || workflows.resolveWorkspace(workflow, settings)
       || pickWorkspace(clean, settings);
-    const catalog = workerCatalog();
+    // 负载也带上：同开销的 Worker 之间，派给现在空闲的那个（claude 满了就走 deepseek）。
+    const catalog = workerCatalog({ load: scheduler.workerLoad() });
     // 优先级：明确点名 > 工作流程指定的 Worker > 分配规则 > 模型 > 能力 > 兜底。
     const need = detectNeed(clean, { decided: true });
     const named = namedWorker(clean, catalog, { aliases: true });
@@ -685,7 +686,7 @@ async function runRule(rule, { manual = false } = {}) {
     } else {
       const flow = action.workflow ? workflows.getWorkflow(action.workflow) : null;
       const flowWorker = flow?.worker && isWorker(flow.worker) ? flow.worker : null;
-      const worker = action.worker && isWorker(action.worker) ? action.worker : flowWorker || defaultWorker();
+      const worker = action.worker && isWorker(action.worker) ? action.worker : flowWorker || defaultWorker(scheduler.workerLoad());
       if (!worker) throw new Error('本机没有可用的 Worker');
       const cwd = ruleWorkspace(action.cwd, settings);
       const title = action.title || rule.name;

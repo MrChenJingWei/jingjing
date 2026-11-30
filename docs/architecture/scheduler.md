@@ -75,6 +75,8 @@
 4. 每个 Worker 再按自己的 `limits.concurrency` 限额；某个 Worker 满了跳过它的任务，让别的 Worker 的任务先跑；
 5. `UPDATE tasks SET status='running' WHERE id=? AND status='queued'` 原子占位，占到才 `execute()`。
 
+`workerLoad()` 是调度器对外报的负载：每个 Worker 在跑几个、排队几个、自己的并发上限、最近一次接活的时间。Router 派活时用它挑空闲的 Worker（见 [Router · 选 Worker](router.md#选-worker)）；只跟踪（`held`）和等拍板的卡不占并发，也不算进负载。
+
 ## 执行
 
 `execute(task)`：

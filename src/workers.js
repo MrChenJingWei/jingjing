@@ -364,8 +364,12 @@ export function availability() {
   return out;
 }
 
-/** 给 Router / worker-routing 用的精简列表（含不可用的，由 routing 自己过滤）。 */
-export function workerCatalog({ onlyAvailable = false } = {}) {
+/**
+ * 给 Router / worker-routing 用的精简列表（含不可用的，由 routing 自己过滤）。
+ * load：每个 Worker 现在在跑 / 排队多少（scheduler.workerLoad()），派活时用来挑空闲的那个；
+ * 不传就是没有负载数据，选择逻辑退回到开销 + 来源 + id。
+ */
+export function workerCatalog({ onlyAvailable = false, load = null } = {}) {
   return Object.entries(availability())
     .filter(([, item]) => !onlyAvailable || item.available)
     .map(([id, item]) => ({
@@ -380,16 +384,17 @@ export function workerCatalog({ onlyAvailable = false } = {}) {
       aliases: item.aliases,
       capabilities: item.capabilities,
       capabilityLabels: item.capabilityLabels,
-      source: item.source
+      source: item.source,
+      load: load?.[id] || null
     }));
 }
 
 /**
  * 没有指定 Worker 时的默认选择：设置里的兜底 Worker（可用时），否则最便宜的可用文本 Worker；
- * 一个可用的都没有时返回 null。
+ * 一个可用的都没有时返回 null。load 来自调度器，用来在同开销的 Worker 之间挑空闲的。
  */
-export function defaultWorker() {
-  return pickWorker({ workers: workerCatalog(), fallback: getSettings().fallbackWorker || null }).worker || null;
+export function defaultWorker(load = null) {
+  return pickWorker({ workers: workerCatalog({ load }), fallback: getSettings().fallbackWorker || null }).worker || null;
 }
 
 /* --------------------------------- 执行 --------------------------------- */

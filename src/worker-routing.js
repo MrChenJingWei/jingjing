@@ -107,10 +107,52 @@ function namedHit(worker, text) {
   return aliasHit(worker, text) || Boolean(keywordRe(worker)?.test(text));
 }
 
-/** 开销低的优先；同开销时内置优先，再按 id 排，保证结果稳定。 */
+/**
+ * 一个 Worker 现在有多忙：在跑 + 排队的，除上它自己的并发上限（0 表示闲着）。
+ * 负载由调度器算好放在 worker.load 上；没有负载数据时一律算 0，老调用方和单测不受影响。
+ */
+export function loadOf(worker) {
+  const load = worker?.load;
+  if (!load) return 0;
+  const cap = Math.max(1, Number(load.concurrency) || 1);
+  return ((Number(load.running) || 0) + (Number(load.queued) || 0)) / cap;
+}
+
+/** 开销和来源（内置 / 插件）都一样，才允许拿「忙不忙」互相比较：负载推不翻更便宜的 Worker。 */
+function sameTier(a, b) {
+  return (a?.cost ?? 3) === (b?.cost ?? 3)
+    && Boolean(a?.source === 'builtin') === Boolean(b?.source === 'builtin');
+}
+
+/** 「2 个在跑、1 个排队」/「空闲」。 */
+function loadText(worker) {
+  const load = worker.load;
+  const parts = [];
+  if (Number(load.running) > 0) parts.push(`${load.running} 个在跑`);
+  if (Number(load.queued) > 0) parts.push(`${load.queued} 个排队`);
+  return parts.length ? parts.join('、') : '空闲';
+}
+
+/** 负载参与了选择时才说一句「X 正忙，这次交给更空的」；没负载数据就没有更忙的兄弟，自然不多话。 */
+function loadNote(candidates, picked) {
+  const busy = candidates
+    .filter((w) => w.id !== picked.id && sameTier(w, picked) && loadOf(w) > loadOf(picked))
+    .sort((a, b) => loadOf(b) - loadOf(a))[0];
+  if (!busy) return '';
+  const target = loadOf(picked) === 0 ? '空闲的' : '更空的';
+  return `（「${busy.label || busy.id}」${loadText(busy)}，这次交给${target}）`;
+}
+
+/**
+ * 开销低优先；同开销内置优先；开销和来源都相同时，谁现在更空优先，
+ * 一样空就挑最久没接活的，最后才按 id 兜底保证结果稳定。
+ * 负载只在这一层打破平局，推不翻更便宜的 Worker，也推不翻点名 / 流程 / 规则。
+ */
 function byPreference(a, b) {
   return (a.cost ?? 3) - (b.cost ?? 3)
     || Number(b.source === 'builtin') - Number(a.source === 'builtin')
+    || loadOf(a) - loadOf(b)
+    || String(a.load?.lastAt || '').localeCompare(String(b.load?.lastAt || ''))
     || String(a.id).localeCompare(String(b.id));
 }
 
@@ -120,14 +162,16 @@ function cheapest(workers, predicate) {
 
 const can = (worker, ability) => Array.isArray(worker?.abilities) && worker.abilities.includes(ability);
 
-/** 给模型看的一行 Worker 说明：描述 + 用户补充的本机能力（比如接了哪些 MCP）+ 能力标签。 */
+/** 给模型看的一行 Worker 说明：描述 + 用户补充的本机能力（比如接了哪些 MCP）+ 能力标签 + 现在忙不忙。 */
 export function describeWorker(w) {
   const desc = w.description ? `：${w.description}` : '';
   const notes = w.notes ? `；本机补充：${w.notes}` : '';
   const abilities = w.abilities?.length ? ` [能力：${w.abilities.join(', ')}]` : '';
   const aliases = w.aliases?.length ? ` [别名：${w.aliases.join('、')}]` : '';
   const capabilities = w.capabilityLabels?.length ? ` [能用：${w.capabilityLabels.join('、')}]` : '';
-  return `- ${w.id}（${w.label || w.id}）${desc}${notes}${abilities}${aliases}${capabilities}`;
+  // 模型也能看到谁闲着：它提名时就不用只认名字，能顺手避开忙的那几个。
+  const load = w.load ? ` [现在：${loadText(w)}]` : '';
+  return `- ${w.id}（${w.label || w.id}）${desc}${notes}${abilities}${aliases}${capabilities}${load}`;
 }
 
 /**
@@ -202,34 +246,50 @@ export function pickWorker({
   if (requestedUsable && (!need || can(requestedWorker, need))) {
     const fitsCapability = !wanted.length || !cap.workers.length || cap.workers.some((w) => w.id === requested);
     if (fitsCapability) {
+      // 模型提名的 Worker 正忙、而有同样开销、同样能干的兄弟闲着：派活这一步就换过去，
+      // 别让这张卡排在满员的队列后面干等（点名 / 流程 / 规则指定的不经过这里）。
+      const idle = usable.filter((w) => w.id !== requested
+        && sameTier(w, requestedWorker)
+        && (!need || can(w, need))
+        && (!wanted.length || !cap.workers.length || cap.workers.some((c) => c.id === w.id)));
+      const peer = idle.filter((w) => loadOf(w) < loadOf(requestedWorker)).sort(byPreference)[0];
+      if (peer) {
+        return { worker: peer.id, need, reason: 'load', note: loadNote([requestedWorker], peer) };
+      }
       return { worker: requested, need, reason: decided ? 'model' : 'requested', note: '' };
     }
   }
-  // 4. 能力候选：唯一直接选；多个按偏好；模型优先在候选里。
+  // 4. 能力候选：唯一直接选；多个按偏好；模型优先在候选里（候选里也有更空的，就让更空的先上）。
   if (cap.workers.length) {
-    const picked = requestedUsable && cap.workers.some((w) => w.id === requested)
+    const ranked = cap.workers.slice().sort(byPreference);
+    const picked = requestedUsable && cap.workers.some((w) => w.id === requested) && loadOf(requestedWorker) <= loadOf(ranked[0])
       ? requestedWorker
-      : cap.workers.slice().sort(byPreference)[0];
+      : ranked[0];
     return {
       worker: picked.id,
       need,
       reason: 'capability',
-      note: `${showCapability(picked)}${wanted.length ? `（按能力「${wanted.join('、')}」）` : ''}`
+      note: `${showCapability(picked)}${wanted.length ? `（按能力「${wanted.join('、')}」）` : ''}${loadNote(cap.workers, picked)}`
     };
   }
   // 5. 文本明确需要某种能力时，要求 Worker 具备它。
   if (need) {
-    const picked = cheapest(usable, (w) => can(w, need));
-    if (picked) return { worker: picked.id, need, reason: 'ability', note: unavailableNote(picked) };
+    const able = usable.filter((w) => can(w, need)).sort(byPreference);
+    const picked = able[0];
+    if (picked) {
+      return { worker: picked.id, need, reason: 'ability', note: `${unavailableNote(picked)}${loadNote(able, picked)}` };
+    }
   }
 
   // 6. 兜底：主人指定的兜底 Worker（比如舍得花钱的用 Claude Code），否则最便宜的文本 Worker。
-  const fallback = (preferred ? usable.find((w) => w.id === preferred) : null)
+  const explicitFallback = preferred ? usable.find((w) => w.id === preferred) : null;
+  const fallback = explicitFallback
     || cheapest(usable, (w) => can(w, 'text')) || usable.slice().sort(byPreference)[0] || null;
   if (fallback) {
     const note = unavailableNote(fallback)
       || (need ? `（本机没有具备「${need}」能力的 Worker，先交给「${label(fallback)}」）` : '');
-    return { worker: fallback.id, need, reason: 'fallback', note };
+    // 主人自己指定的兜底 Worker 是明确意图，不按空闲度替他换。
+    return { worker: fallback.id, need, reason: 'fallback', note: `${note}${explicitFallback ? '' : loadNote(usable.filter((w) => can(w, 'text')), fallback)}` };
   }
   return { worker: requested || null, need, reason: 'none', note: '' };
 }

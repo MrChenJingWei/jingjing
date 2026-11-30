@@ -143,7 +143,7 @@ export function createTask({
   // 只跟踪、不执行：建成 held，调度器不会去取，等主人点「开始执行」。
   held = false
 }) {
-  const chosen = worker || defaultWorker();
+  const chosen = worker || defaultWorker(workerLoad());
   if (!chosen) {
     const err = new Error('本机没有可用的 Worker，先在设置里启用或安装一个');
     err.statusCode = 400;
@@ -635,6 +635,36 @@ async function execute(task) {
     pump();
     bus.emit('stats/updated', stats());
   }
+}
+
+/**
+ * 每个 Worker 现在有多忙：在跑几个、排队几个、自己的并发上限、最近一次接活的时间。
+ * 派活时用它挑空闲的 Worker（worker-routing.js 的 byPreference）：同开销同来源才互相比较，
+ * 负载推不翻更便宜的开销，也推不翻点名 / 流程 / 规则。
+ */
+export function workerLoad() {
+  const rows = db.prepare(`
+    SELECT worker,
+      SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
+      SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued,
+      MAX(created_at) AS last_at
+    FROM tasks
+    WHERE status IN ('running', 'queued')
+    GROUP BY worker
+  `).all();
+  const out = {};
+  for (const row of rows) {
+    const running = Number(row.running) || 0;
+    const queued = Number(row.queued) || 0;
+    const limit = Math.max(1, Number(workerLimits(row.worker).concurrency) || 1);
+    out[row.worker] = {
+      running,
+      queued,
+      concurrency: limit,
+      lastAt: row.last_at || ''
+    };
+  }
+  return out;
 }
 
 function pump() {
