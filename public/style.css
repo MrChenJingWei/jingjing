@@ -2306,6 +2306,9 @@ body { font-size: 15px; line-height: 1.65; letter-spacing: .01em; }
 
 /* 弹窗：有空间就别在里面滚；放不下才滚，且按钮始终在底部 */
 .dialog { max-height: calc(100dvh - 32px); overflow: hidden; border-radius: var(--r-xl); width: min(560px, calc(100vw - 32px)); }
+/* 自绘下拉挂在对话框里时，dialog 的 overflow: hidden 会把超出卡片的选项裁掉（看不见、也点不到）：
+   打开弹层期间临时放开，关闭时由 select.js 去掉这个类。 */
+.dialog.xsel-unclip { overflow: visible; }
 .dialog > form { max-height: calc(100dvh - 32px); padding: 22px 24px 20px; }
 .dialog-body { overflow-y: auto; overscroll-behavior: contain; }
 .dialog h3 { font-size: 18px; }

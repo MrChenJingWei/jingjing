@@ -221,9 +221,13 @@ function open(ctrl, initial = '') {
     ${searchable ? `<label class="xsel-search">${SEARCH}<input type="text" placeholder="搜索…" autocomplete="off" spellcheck="false" aria-label="搜索选项" /></label>` : ''}
     <ul class="xsel-list" role="listbox" tabindex="-1"></ul>`;
   // 在打开的 <dialog> 里时挂到 dialog 上：dialog 在顶层，挂到 body 会被盖住。
+  // 但 dialog 有 overflow: hidden，超出卡片的部分会被裁掉（下面几行看不见也点不到）；
+  // 打开弹层期间临时放开，关闭时还原。
   const host = select.closest('dialog[open]') || document.body;
   host.append(pop);
-  const state = { ctrl, pop, list: pop.querySelector('.xsel-list'), input: pop.querySelector('input'), query: initial, items: [], active: 0 };
+  const unclip = host instanceof HTMLDialogElement ? host : null;
+  unclip?.classList.add('xsel-unclip');
+  const state = { ctrl, pop, host: unclip, list: pop.querySelector('.xsel-list'), input: pop.querySelector('input'), query: initial, items: [], active: 0 };
   current = state;
   renderList(state);
   const selectedIndex = state.items.findIndex((item) => item.option === select.options[select.selectedIndex]);
@@ -304,8 +308,9 @@ function choose(state, index) {
 
 export function close(refocus = false) {
   if (!current) return;
-  const { pop, ctrl } = current;
+  const { pop, ctrl, host } = current;
   current = null;
+  host?.classList.remove('xsel-unclip');
   ctrl.trigger.setAttribute('aria-expanded', 'false');
   ctrl.trigger.classList.remove('is-open');
   ctrl.input?.setAttribute('aria-expanded', 'false');
@@ -431,8 +436,11 @@ function openCombo(ctrl, { showAll }) {
   const pop = document.createElement('div');
   pop.className = 'xsel-pop is-combo';
   pop.innerHTML = '<ul class="xsel-list" role="listbox" tabindex="-1"></ul>';
-  (ctrl.input.closest('dialog[open]') || document.body).append(pop);
-  const state = { ctrl, pop, list: pop.querySelector('.xsel-list'), query: ctrl.input.value, showAll, items: [], active: 0 };
+  const host = ctrl.input.closest('dialog[open]') || document.body;
+  host.append(pop);
+  const unclip = host instanceof HTMLDialogElement ? host : null;
+  unclip?.classList.add('xsel-unclip');
+  const state = { ctrl, pop, host: unclip, list: pop.querySelector('.xsel-list'), query: ctrl.input.value, showAll, items: [], active: 0 };
   current = state;
   renderCombo(state);
   const selected = state.items.findIndex((item) => item.value === ctrl.input.value);
@@ -486,7 +494,13 @@ document.addEventListener('scroll', (event) => {
   else position(current);
 }, true);
 // 对话框关闭时把它里面的弹层一起收掉。
-document.addEventListener('close', () => { if (current && !current.pop.isConnected) current = null; else if (current && current.pop.closest('dialog:not([open])')) close(); }, true);
+document.addEventListener('close', () => {
+  if (!current) return;
+  if (!current.pop.isConnected) {
+    current.host?.classList.remove('xsel-unclip');
+    current = null;
+  } else if (current.pop.closest('dialog:not([open])')) close();
+}, true);
 
 new MutationObserver((records) => {
   for (const record of records) {
