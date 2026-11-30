@@ -1,5 +1,5 @@
-const CACHE = 'jingjing-shell-v60';
-const ASSET_VERSION = '20261130-1';
+const CACHE = 'jingjing-shell-v61';
+const ASSET_VERSION = '20261130-2';
 const ASSETS = [
   '/',
   '/index.html',
