@@ -1,0 +1,57 @@
+{
+  "$schema": "../../plugins/plugin.schema.json",
+  "id": "agy",
+  "apiVersion": 1,
+  "kind": "worker",
+  "name": "Antigravity CLI",
+  "version": "1.0.0",
+  "icon": "A",
+  "description": "调用本机的 agy（Google Antigravity CLI），在任务工作区里读写代码、执行命令、操作 git 仓库。第一次用要先在终端里跑一次 agy 完成登录。",
+  "entry": "index.js",
+  "worker": {
+    "abilities": [
+      "code",
+      "write-file",
+      "manage-files",
+      "text"
+    ],
+    "cost": 4,
+    "keywords": "antigravity|\\bagy\\b",
+    "recovery": "resume",
+    "timeoutMinutes": 60,
+    "concurrency": 1,
+    "retries": 0,
+    "aliases": [
+      "antigravity",
+      "agy",
+      "antigravity cli"
+    ],
+    "capabilities": [
+      "shell",
+      "git",
+      "npm"
+    ]
+  },
+  "config": [
+    {
+      "key": "model",
+      "label": "模型",
+      "type": "text",
+      "placeholder": "gemini-4-argon-medium（留空用 agy 自己的默认）",
+      "help": "agy models 里列出的 id。带 low / medium / high 后缀的 id 就不要再选下面的推理强度，agy 会报冲突。"
+    },
+    {
+      "key": "effort",
+      "label": "推理强度",
+      "type": "select",
+      "default": "",
+      "options": [
+        { "value": "", "label": "跟随模型" },
+        { "value": "low", "label": "low" },
+        { "value": "medium", "label": "medium" },
+        { "value": "high", "label": "high" }
+      ],
+      "help": "只在模型 id 没带后缀时有用；模型名里已经有 low / medium / high 时留空。"
+    }
+  ]
+}

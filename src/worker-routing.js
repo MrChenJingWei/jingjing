@@ -1,7 +1,7 @@
 /**
  * 按「能力」把任务派给 Worker。这里不认识任何具体的 Worker id：
  * 内置 Worker 和插件 Worker 都通过 manifest 的 worker 段声明 abilities / cost / keywords，
- * Router 只问「谁能做这件事、谁最便宜」。
+ * Router 只问「谁能做这件事、谁现在最空、谁更便宜」。
  *
  * 纯函数，方便单测；可用 Worker 列表由调用方（workers.workerCatalog）传入。
  */
@@ -87,9 +87,9 @@ export function handoffWorker(option, workers = []) {
   return HANDOFF_RE.test(String(option || '')) ? namedWorker(option, workers) : null;
 }
 
-/** 能做这件事（具备 ability）的可用 Worker 里开销最低的一个。 */
+/** 能做这件事（具备 ability）的可用 Worker 里现在最空的一个；一样空时开销低的优先。 */
 export function cheapestWith(workers, ability) {
-  return cheapest(workers.filter((w) => w.available !== false), (w) => can(w, ability));
+  return bestCandidate(workers.filter((w) => w.available !== false), (w) => can(w, ability));
 }
 
 function keywordRe(worker) {
@@ -118,10 +118,11 @@ export function loadOf(worker) {
   return ((Number(load.running) || 0) + (Number(load.queued) || 0)) / cap;
 }
 
-/** 开销和来源（内置 / 插件）都一样，才允许拿「忙不忙」互相比较：负载推不翻更便宜的 Worker。 */
-function sameTier(a, b) {
-  return (a?.cost ?? 3) === (b?.cost ?? 3)
-    && Boolean(a?.source === 'builtin') === Boolean(b?.source === 'builtin');
+/** 一样空时谁更值得选：便宜的、内置的、id 靠前的。负载相同的时候才轮到它。 */
+function idlePreference(a, b) {
+  return (a?.cost ?? 3) - (b?.cost ?? 3)
+    || Number(b?.source === 'builtin') - Number(a?.source === 'builtin')
+    || String(a?.id).localeCompare(String(b?.id));
 }
 
 /** 「2 个在跑、1 个排队」/「空闲」。 */
@@ -133,30 +134,31 @@ function loadText(worker) {
   return parts.length ? parts.join('、') : '空闲';
 }
 
-/** 负载参与了选择时才说一句「X 正忙，这次交给更空的」；没负载数据就没有更忙的兄弟，自然不多话。 */
+/** 负载参与了选择时才说一句「X 正忙，这次交给更空的」；没负载数据就没有更忙的候选，自然不多话。 */
 function loadNote(candidates, picked) {
   const busy = candidates
-    .filter((w) => w.id !== picked.id && sameTier(w, picked) && loadOf(w) > loadOf(picked))
-    .sort((a, b) => loadOf(b) - loadOf(a))[0];
+    .filter((w) => w.id !== picked.id && loadOf(w) > loadOf(picked) && idlePreference(w, picked) < 0)
+    .sort((a, b) => loadOf(b) - loadOf(a) || idlePreference(a, b))[0];
   if (!busy) return '';
   const target = loadOf(picked) === 0 ? '空闲的' : '更空的';
   return `（「${busy.label || busy.id}」${loadText(busy)}，这次交给${target}）`;
 }
 
 /**
- * 开销低优先；同开销内置优先；开销和来源都相同时，谁现在更空优先，
- * 一样空就挑最久没接活的，最后才按 id 兜底保证结果稳定。
- * 负载只在这一层打破平局，推不翻更便宜的 Worker，也推不翻点名 / 流程 / 规则。
+ * 谁空谁上：先比负载（在跑 + 排队，按各自的并发上限归一）；
+ * 一样空时挑开销低的、内置的，再按「最久没接活」，最后才按 id 保证结果稳定。
+ * 没有负载数据（单测、插件直接调用）时会自然退化成「开销 → 来源 → id」。
  */
 function byPreference(a, b) {
-  return (a.cost ?? 3) - (b.cost ?? 3)
+  return loadOf(a) - loadOf(b)
+    || (a.cost ?? 3) - (b.cost ?? 3)
     || Number(b.source === 'builtin') - Number(a.source === 'builtin')
-    || loadOf(a) - loadOf(b)
     || String(a.load?.lastAt || '').localeCompare(String(b.load?.lastAt || ''))
     || String(a.id).localeCompare(String(b.id));
 }
 
-function cheapest(workers, predicate) {
+/** 候选里最该上的那个（谁空谁上，一样空再比开销 / 来源）。 */
+function bestCandidate(workers, predicate) {
   return workers.filter(predicate).sort(byPreference)[0] || null;
 }
 
@@ -196,7 +198,7 @@ export function namedWorker(text, workers = [], { aliases = false, includeUnavai
  * @param {string|null} input.requested  模型或调用方建议的 Worker id
  * @param {boolean} input.decided   requested 是否来自模型判断
  * @param {Array} input.workers     [{ id, label, available, abilities, cost, keywords, source }]
- * @param {string|null} input.fallback  主人在设置里指定的兜底 Worker；不可用或没指定时用最便宜的文本 Worker
+ * @param {string|null} input.fallback  主人在设置里指定的兜底 Worker；不可用或没指定时用最闲的文本 Worker（一样闲挑便宜的）
  * @param {boolean} input.aliases  是否认主人对话里的口语别名（外部来源不要传）
  * @returns {{ worker: string|null, need: string|null, reason: string, note: string }}
  */
@@ -246,10 +248,9 @@ export function pickWorker({
   if (requestedUsable && (!need || can(requestedWorker, need))) {
     const fitsCapability = !wanted.length || !cap.workers.length || cap.workers.some((w) => w.id === requested);
     if (fitsCapability) {
-      // 模型提名的 Worker 正忙、而有同样开销、同样能干的兄弟闲着：派活这一步就换过去，
+      // 模型提名的 Worker 正忙、而有更空的候选（能做的都算，不限于同开销）：派活这一步就换过去，
       // 别让这张卡排在满员的队列后面干等（点名 / 流程 / 规则指定的不经过这里）。
       const idle = usable.filter((w) => w.id !== requested
-        && sameTier(w, requestedWorker)
         && (!need || can(w, need))
         && (!wanted.length || !cap.workers.length || cap.workers.some((c) => c.id === w.id)));
       const peer = idle.filter((w) => loadOf(w) < loadOf(requestedWorker)).sort(byPreference)[0];
@@ -259,7 +260,7 @@ export function pickWorker({
       return { worker: requested, need, reason: decided ? 'model' : 'requested', note: '' };
     }
   }
-  // 4. 能力候选：唯一直接选；多个按偏好；模型优先在候选里（候选里也有更空的，就让更空的先上）。
+  // 4. 能力候选：唯一直接选；多个按偏好；模型优先在候选里（同样空才优先，有更空的就让更空的先上）。
   if (cap.workers.length) {
     const ranked = cap.workers.slice().sort(byPreference);
     const picked = requestedUsable && cap.workers.some((w) => w.id === requested) && loadOf(requestedWorker) <= loadOf(ranked[0])
@@ -281,10 +282,10 @@ export function pickWorker({
     }
   }
 
-  // 6. 兜底：主人指定的兜底 Worker（比如舍得花钱的用 Claude Code），否则最便宜的文本 Worker。
+  // 6. 兜底：主人指定的兜底 Worker（比如舍得花钱的用 Claude Code），否则最闲的文本 Worker。
   const explicitFallback = preferred ? usable.find((w) => w.id === preferred) : null;
   const fallback = explicitFallback
-    || cheapest(usable, (w) => can(w, 'text')) || usable.slice().sort(byPreference)[0] || null;
+    || bestCandidate(usable, (w) => can(w, 'text')) || usable.slice().sort(byPreference)[0] || null;
   if (fallback) {
     const note = unavailableNote(fallback)
       || (need ? `（本机没有具备「${need}」能力的 Worker，先交给「${label(fallback)}」）` : '');

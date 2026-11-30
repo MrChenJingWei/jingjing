@@ -143,7 +143,7 @@ test('内置 Worker 通过同一个加载器注册，并能在演示模式下执
   const errors = await workers.loadBuiltinWorkers();
   assert.deepEqual(errors, []);
   const avail = workers.availability();
-  for (const id of ['llm', 'file', 'shell', 'claude', 'codex', 'dsh']) {
+  for (const id of ['llm', 'file', 'shell', 'claude', 'codex', 'dsh', 'agy']) {
     assert.equal(avail[id]?.source, 'builtin', id);
   }
   assert.equal(avail.memory, undefined, '记忆是静静内置的功能，不是 Worker');

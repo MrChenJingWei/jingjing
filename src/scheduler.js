@@ -639,30 +639,42 @@ async function execute(task) {
 
 /**
  * 每个 Worker 现在有多忙：在跑几个、排队几个、自己的并发上限、最近一次接活的时间。
- * 派活时用它挑空闲的 Worker（worker-routing.js 的 byPreference）：同开销同来源才互相比较，
- * 负载推不翻更便宜的开销，也推不翻点名 / 流程 / 规则。
+ * 派活时用它挑空闲的 Worker（worker-routing.js 的 byPreference）：谁空谁上；
+ * 一样空时按「最久没接活」轮转，所以最近一次接活要看所有任务，而不只是还在跑的。
  */
 export function workerLoad() {
-  const rows = db.prepare(`
+  const active = db.prepare(`
     SELECT worker,
       SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
-      SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued,
-      MAX(created_at) AS last_at
+      SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued
     FROM tasks
     WHERE status IN ('running', 'queued')
     GROUP BY worker
   `).all();
+  // 「最近一次接活」看所有任务（只跟踪的不算：它是主人放着的卡，不是 Worker 接的活），
+  // 全闲时用它轮转，不然永远按 id 挑同一个。
+  const recent = db.prepare(
+    "SELECT worker, MAX(created_at) AS last_at FROM tasks WHERE status <> 'held' GROUP BY worker"
+  ).all();
   const out = {};
-  for (const row of rows) {
-    const running = Number(row.running) || 0;
-    const queued = Number(row.queued) || 0;
-    const limit = Math.max(1, Number(workerLimits(row.worker).concurrency) || 1);
-    out[row.worker] = {
-      running,
-      queued,
-      concurrency: limit,
-      lastAt: row.last_at || ''
-    };
+  const entry = (worker) => {
+    if (!out[worker]) {
+      out[worker] = {
+        running: 0,
+        queued: 0,
+        concurrency: Math.max(1, Number(workerLimits(worker).concurrency) || 1),
+        lastAt: ''
+      };
+    }
+    return out[worker];
+  };
+  for (const row of active) {
+    const item = entry(row.worker);
+    item.running = Number(row.running) || 0;
+    item.queued = Number(row.queued) || 0;
+  }
+  for (const row of recent) {
+    if (row.worker) entry(row.worker).lastAt = row.last_at || '';
   }
   return out;
 }

@@ -27,7 +27,7 @@ flowchart TB
 
   subgraph L3["执行"]
     Sch["调度器<br/>队列 · 拍板 · 恢复"]
-    W["Worker<br/>llm · file · shell · claude · codex · dsh · 插件"]
+    W["Worker<br/>llm · file · shell · claude · codex · dsh · agy · 插件"]
   end
 
   subgraph L4["结束后"]

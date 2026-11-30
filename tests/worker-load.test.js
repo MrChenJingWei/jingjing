@@ -58,8 +58,36 @@ test('都空闲时保持原来的顺序（按 id 兜底，结果稳定）', () =
   assert.equal(picked.note, '');
 });
 
-test('负载推不翻开销：更便宜的 Worker 再忙也先给它', () => {
-  assert.equal(pickWorker({ text: '随便聊聊', workers: [llmBusy, claudeIdle] }).worker, 'llm');
+test('空闲优先：便宜的 Worker 再忙，也让给空闲的（跨开销也算）', () => {
+  const picked = pickWorker({ text: '随便聊聊', workers: [llmBusy, claudeIdle] });
+  assert.equal(picked.worker, 'claude');
+  assert.match(picked.note, /「问答」2 个在跑，这次交给空闲的/);
+});
+
+test('都空闲时才按开销挑便宜的', () => {
+  const llmIdle = { ...llmBusy, load: { running: 0, queued: 0, concurrency: 2 } };
+  const picked = pickWorker({ text: '随便聊聊', workers: [llmIdle, claudeIdle] });
+  assert.equal(picked.worker, 'llm');
+  assert.equal(picked.note, '');
+});
+
+test('便宜的 Worker 忙时，简单的写文件也能落到空闲的编码 Agent', () => {
+  const fileBusy = {
+    id: 'file', label: '文件生成', abilities: ['write-file'], cost: 1, source: 'builtin', available: true,
+    load: { running: 1, queued: 1, concurrency: 2 }
+  };
+  const picked = pickWorker({ text: '生成一个 a.md 文件', workers: [fileBusy, claudeIdle] });
+  assert.equal(picked.worker, 'claude');
+  assert.match(picked.note, /「文件生成」/);
+});
+
+test('全闲时按「最久没接活」轮转，不再永远压在一个 Worker 上', () => {
+  const agyUsed = coder('agy', 'Antigravity CLI', { load: { running: 0, queued: 0, concurrency: 1, lastAt: '2026-11-30T03:00:00Z' } });
+  const claudeUsed = coder('claude', 'Claude Code', { load: { running: 0, queued: 0, concurrency: 1, lastAt: '2026-11-30T02:00:00Z' } });
+  const dshNever = coder('dsh', 'DeepSeek Harness', { load: { running: 0, queued: 0, concurrency: 1, lastAt: '' } });
+  assert.equal(pickWorker({ text: '修复登录页的 bug', workers: [agyUsed, claudeUsed] }).worker, 'claude', '更久没接活的先上');
+  assert.equal(pickWorker({ text: '修复登录页的 bug', workers: [agyUsed, claudeUsed, dshNever] }).worker, 'dsh', '从没接活的先试一次');
+  assert.equal(pickWorker({ text: '修复登录页的 bug', workers: [agyUsed, claudeUsed] }).note, '', '轮转不需要解释');
 });
 
 test('模型提名了忙的那个、同开销的兄弟闲着：派活时改交给空闲的', () => {
@@ -81,14 +109,14 @@ test('模型提名了忙的那个、同开销的兄弟闲着：派活时改交�
     workers: [claudeIdle, dshIdle]
   }).worker, 'claude');
 
-  // 开销不一样时不换：空闲但更贵的 Worker 抢不走。
+  // 空闲优先也跨开销：空闲但更贵的 Worker 照样接走（代价是花钱）。
   const pricey = { ...dshIdle, cost: 5 };
   assert.equal(pickWorker({
     text: '改一下这个函数',
     requested: 'claude',
     decided: true,
     workers: [claudeBusy, pricey]
-  }).worker, 'claude');
+  }).worker, 'dsh');
 });
 
 test('点名是明确意图：主人说用 claude，它再忙也照旧', () => {
@@ -157,6 +185,12 @@ test('负载 = 在跑 + 排队（只跟踪的不算），派活时挑空闲的�
   scheduler.cancel(second.id);
   claudeCalls[0].release({ status: 'done', summary: 'ok' });
   await waitFor(() => scheduler.stats().running === 0, '槽位释放');
-  assert.equal(scheduler.workerLoad().claude, undefined, '跑完以后 claude 不再占负载');
+  const after = scheduler.workerLoad().claude;
+  assert.equal(after.running, 0);
+  assert.equal(after.queued, 0);
+  assert.ok(after.lastAt, '跑过的 Worker 记下最近一次接活');
   assert.equal(scheduler.getTask(first.id).status, 'done');
+  // 下一张编码任务轮到从没接活的 dsh，而不是刚跑完的 claude。
+  const next = pickWorker({ text: '修复登录页的 bug', workers: workers.workerCatalog({ load: scheduler.workerLoad() }) });
+  assert.equal(next.worker, 'dsh');
 });

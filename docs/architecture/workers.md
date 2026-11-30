@@ -24,9 +24,11 @@
 | `claude` | Claude Code | code · write-file · manage-files · text | 4 | resume | 60 分钟 / 1 / 0 |
 | `codex` | Codex | code · write-file · manage-files · text | 4 | ask | 60 分钟 / 1 / 0 |
 | `dsh` | DeepSeek Harness | code · write-file · manage-files · text | 4 | resume | 60 分钟 / 1 / 0 |
+| `agy` | Antigravity CLI | code · write-file · manage-files · text | 4 | resume | 60 分钟 / 1 / 0 |
 
 - `shell` / `file` 只在任务工作区里移动或写文件，越界（`isInside` 校验）直接失败；
 - `claude` 以 `claude -p` 运行，权限由工作区 / 拍板放开的范围换算成 `--permission-mode`、`--allowedTools`、`--add-dir`；后台没人能点「允许」，被拦下的操作会停下来问主人，放开后接着原来的会话继续；
+- `agy` 以 `agy -p` 运行（Google Antigravity CLI）：只读权限用 `plan` 模式，可改文件用 `accept-edits` 并把放开的命令换算成 `command(...)` 规则，完整权限用 `--dangerously-skip-permissions`；会话 id 来自结果里的 `conversation_id`，下次用 `--conversation` 接着跑。第一次用要先在终端里跑一次 `agy` 完成登录，无头模式不读桌面 App 的登录状态；
 - 编码类 Worker 存会话 id，拍板后、重启后能接着原来的会话。
 
 用户安装的 Worker 插件在 `<data>/plugins/<id>/`，由 [插件体系](plugins.md) 加载后注册进来。
@@ -74,6 +76,7 @@
 | `recovery` | 重启恢复时的断点 |
 | `followup` | 接着做：`{ round, text }` |
 | `sessionId` | 上次的会话 id |
+| `timeoutMinutes` | 这次执行的超时（分钟），Worker 可以在自己的命令行上按它设更早的截止时间 |
 | `approvalGuide` | 「怎么停下来问主人」的说明（`[[APPROVAL]]` 标记），转述给自己的 Agent |
 | `config` | 这个 Worker 的配置（manifest 默认值 + 本机设置） |
 | `settings` | 去掉 Key 和通道凭据的设置 |
@@ -127,7 +130,7 @@ Authorization: Bearer $JINGJING_RUN_TOKEN
 选择逻辑是纯函数（`worker-routing.js`），不认识任何具体的 Worker id，只看 manifest 声明：
 
 - `workerCatalog({ load })` 给出每个 Worker 的能力、开销、别名、可用性（`detect()` 检测本机命令；`which` 结果缓存 30 秒，点「检测」时清空），带上 `load` 时还给出它现在忙不忙（来自调度器的 `workerLoad()`）；
-- `pickWorker()` 按 点名 > 流程 > 规则 > 模型 > 能力 > 硬能力 > 兜底 选；偏好开销低、内置优先；开销和来源都一样时，挑现在空闲的那个（一样空轮给最久没接活的），最后才按 id 保证稳定；
+- `pickWorker()` 按 点名 > 流程 > 规则 > 模型 > 能力 > 硬能力 > 兜底 选；同一层里**谁空谁上**：一样空才按开销、内置、最久没接活，最后按 id 保证稳定；
 - 分配规则（`worker_rules`，`worker-rules.js`）按文本、来源、事件类型、工作区匹配；
 - 能力目录在 `src/capabilities.json`，`hostTool` 类能力在没有 Worker 显式声明时由有 `shell` 能力的 Worker 承担。
 

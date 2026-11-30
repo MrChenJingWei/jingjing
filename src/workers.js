@@ -390,8 +390,8 @@ export function workerCatalog({ onlyAvailable = false, load = null } = {}) {
 }
 
 /**
- * 没有指定 Worker 时的默认选择：设置里的兜底 Worker（可用时），否则最便宜的可用文本 Worker；
- * 一个可用的都没有时返回 null。load 来自调度器，用来在同开销的 Worker 之间挑空闲的。
+ * 没有指定 Worker 时的默认选择：设置里的兜底 Worker（可用时），否则最闲的可用文本 Worker
+ * （一样闲时挑开销低的）；一个可用的都没有时返回 null。load 来自调度器，用来挑现在有空的那个。
  */
 export function defaultWorker(load = null) {
   return pickWorker({ workers: workerCatalog({ load }), fallback: getSettings().fallbackWorker || null }).worker || null;
@@ -420,6 +420,8 @@ function hostContext(descriptor, task, ctx) {
     recovery: ctx.recovery || null,
     log: (message) => console.log(`[worker:${descriptor.id}] ${message}`),
     config: workerConfig(descriptor),
+    // 这一次执行的超时（分钟）：Worker 可以按它在自己的命令行上设一个更早的截止时间。
+    timeoutMinutes: workerLimits(descriptor.id).timeoutMinutes,
     settings: pluginSettings(settings),
     resume: ctx.resume || null,
     // 主人在已经结束的卡上「接着做」：{ round, text }。task.prompt 已经拼好了前几轮，能续会话的 Worker 可以只发 text。

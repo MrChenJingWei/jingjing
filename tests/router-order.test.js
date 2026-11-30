@@ -30,7 +30,7 @@ function addWorker(id, worker) {
 }
 
 await workers.loadBuiltinWorkers();
-for (const id of ['llm', 'file', 'shell', 'claude', 'codex', 'dsh']) workers.deleteBuiltinWorker(id);
+for (const id of ['llm', 'file', 'shell', 'claude', 'codex', 'dsh', 'agy']) workers.deleteBuiltinWorker(id);
 addWorker('coder', { abilities: ['code', 'text'], cost: 4, aliases: ['coder', '编码助手'], capabilities: ['shell'] });
 addWorker('writer', { abilities: ['text'], cost: 1, aliases: ['writer'] });
 addWorker('sleepy', { abilities: ['text'], cost: 1, aliases: ['sleepy'] });

@@ -20,7 +20,7 @@ test.after(() => removeTemp(dataDir));
 await workers.loadBuiltinWorkers();
 const manifest = validateManifest({ id: 'quiet', kind: 'worker', name: '安静', entry: 'index.js', worker: { abilities: ['text', 'code'], cost: 1 } });
 workers.registerWorkerPlugin({ manifest, module: { execute: () => new Promise(() => {}) }, dir: path.join(dataDir, 'quiet'), isolate: false });
-for (const id of ['llm', 'file', 'shell', 'claude', 'codex', 'dsh']) workers.deleteBuiltinWorker(id);
+for (const id of ['llm', 'file', 'shell', 'claude', 'codex', 'dsh', 'agy']) workers.deleteBuiltinWorker(id);
 saveSettings({ provider: 'deepseek', apiKey: 'sk-test', model: 'deepseek-chat' });
 
 let script = () => ({ status: 500, body: 'unset' });

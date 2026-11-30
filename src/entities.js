@@ -22,7 +22,7 @@ const MAX_KEY = 200;
 const MAX_NAME = 120;
 
 // 只列真的会出现在对话里的工具名；拉丁名按词边界匹配，不会误伤普通单词。
-const TOOLS = ['git', 'npm', 'pnpm', 'yarn', 'node', 'python', 'docker', 'gh', 'claude', 'codex', 'dsh', 'ollama', 'swift', 'xcode'];
+const TOOLS = ['git', 'npm', 'pnpm', 'yarn', 'node', 'python', 'docker', 'gh', 'claude', 'codex', 'dsh', 'agy', 'ollama', 'swift', 'xcode'];
 const FILE_EXT = new Set(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'json', 'md', 'css', 'html', 'yml', 'yaml', 'sql', 'py', 'go', 'rs', 'swift', 'sh', 'plist', 'xml', 'toml', 'ini', 'csv', 'txt']);
 
 const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

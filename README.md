@@ -57,7 +57,7 @@
 
 发版与升级流程见 [docs/RELEASING.md](docs/RELEASING.md)（`npm run release -- 0.7.1 --notes "..."`）。
 
-路由与派活顺序（点名 / 流程 / 规则 / 模型 / 能力 / 兜底；同开销的 Worker 之间按空闲度，claude 满了下一个编码任务直接落到 deepseek）见 [docs/architecture/router.md](docs/architecture/router.md#选-worker)。
+路由与派活顺序（点名 / 流程 / 规则 / 模型 / 能力 / 兜底；候选里谁空谁上，claude 满了下一个编码任务直接落到 deepseek 或 agy）见 [docs/architecture/router.md](docs/architecture/router.md#选-worker)。
 
 ---
 
@@ -224,8 +224,9 @@ npm run plugin:check
 | `claude` | code / write-file / manage-files / text | 调用本机 `claude -p`，支持 `--resume` 续跑 |
 | `codex` | 同上 | 调用本机 `codex exec`（需自行安装） |
 | `dsh` | 同上 | 以 `dsh headless --json` 运行，工具调用和输出会实时显示在任务卡上；自动找 PATH 里的 `dsh` 或「应用程序」里的 DeepSeek Harness.app，要用它自己的 DeepSeek 官方 Key（在 Worker 的「配置」里填，或设环境变量 `DEEPSEEK_API_KEY`）；服务重启打断后会带着上次的会话继续 |
+| `agy` | 同上 | 调用本机 `agy`（Google Antigravity CLI）：只读用 `plan` 模式、可改文件用 `accept-edits`，放开的命令换算成 `command(...)` 规则；`--conversation` 接着上次的会话，工具调用会实时显示在任务卡上；第一次用要先在终端里跑一次 `agy` 完成登录 |
 
-Router 不认具体的 Worker id，只按能力派活（`src/worker-routing.js`）：文本需要什么能力，就在可用的 Worker 里挑具备该能力、开销（`cost`）最低的一个；插件还可以声明 `keywords`，被点名时优先。所以装上一个新的 Worker 插件，不用改任何核心代码就能被自动派到活。
+Router 不认具体的 Worker id，只按能力派活（`src/worker-routing.js`）：先在具备所需能力的可用 Worker 里挑现在最空的（一样空时开销低的优先）；点名 / 流程 / 规则 / 设置里的兜底 Worker 照旧优先。插件还可以声明 `keywords`，被点名时优先。所以装上一个新的 Worker 插件，不用改任何核心代码就能被自动派到活。
 
 任何外部 Agent 都可以通过约定接入：需要人拍板时，在输出的最后单独写一行
 
@@ -403,7 +404,7 @@ npm start
 
 ## Worker 插件
 
-Worker 是执行器，不是任务来源。内置 Worker 包括：问答、文件操作、文件生成、Claude Code、Codex、DeepSeek Harness。记忆（记住、检索、整理）是静静内置的功能，不是 Worker。
+Worker 是执行器，不是任务来源。内置 Worker 包括：问答、文件操作、文件生成、Claude Code、Codex、DeepSeek Harness、Antigravity CLI。记忆（记住、检索、整理）是静静内置的功能，不是 Worker。
 
 - 每个 Worker 右侧都有启用开关：关掉后它不再接任务，但仍留在列表里，随时能打开；自己装的 Worker 插件还可以删除；
 - 也可以安装 `kind: "worker"` 的插件，接入自己主机上的 Agent/CLI；manifest 里用 `worker` 段声明能力、开销、关键词和运行限制，写法见 [plugins/README.md](plugins/README.md#worker-插件)，模板在 `plugins/.template-worker/`；
@@ -561,7 +562,7 @@ jingjing/
 │   └── seed.js            演示数据
 ├── workers/               内置 Worker（和 Worker 插件同一种格式）
 │   ├── llm/ file/ shell/ memory/
-│   └── claude/ codex/ dsh/
+│   └── claude/ codex/ dsh/ agy/
 ├── plugins/               官方插件（随 App 发布，只读）
 │   ├── plugin.schema.json manifest 的 JSON Schema
 │   ├── AUTHORING.md       精简编写规范（静静写插件时交给编码 Agent）
@@ -591,7 +592,7 @@ jingjing/
 
 - **不做“常驻 Agent”**：Agent 跑一轮就退出，连续性由调度器的事件日志负责。任何一个 Agent 崩了都不会拖垮系统。
 - **审批不是弹窗，是一条状态**：审批存在于数据库里，所以服务重启、手机断网、你隔一天再点，都能恢复。
-- **工作区只是起点，不是沙箱**：`shell`、Claude Code、Codex 都以你当前 macOS 账户运行；能访问哪些文件由系统权限和 CLI 自己的配置决定。给静静选目录前请自己确认权限边界。
+- **工作区只是起点，不是沙箱**：`shell`、Claude Code、Codex、Antigravity CLI 都以你当前 macOS 账户运行；能访问哪些文件由系统权限和 CLI 自己的配置决定。给静静选目录前请自己确认权限边界。
 - **本地优先**：任务、事件、记忆、设置都在 `data/jingjing.db`。没有账号，没有云端同步。
 - **发现和执行分离**：插件只交数据，判断和建任务留在核心，所以来源可以随时增删而不影响调度器。
 - **配对码是唯一入口**：主机和手机共用一个码；HTTP 是明文的，所以默认建议 Tailscale 或可信局域网。
