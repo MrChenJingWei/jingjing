@@ -391,8 +391,17 @@ export function workerLabel(id) {
 export function workerGlyph(id) {
   return state.workers?.[id]?.glyph || '工';
 }
+export function workerEntries() {
+  return Object.entries(state.workers || {}).sort((a, b) => {
+    const oa = Number.isFinite(Number(a[1]?.order)) ? Number(a[1].order) : Infinity;
+    const ob = Number.isFinite(Number(b[1]?.order)) ? Number(b[1].order) : Infinity;
+    return oa === ob ? 0 : oa - ob;
+  });
+}
 export function workerIds() {
-  return Object.keys(state.workers || {}).filter((id) => state.workers[id]?.available || !state.workers[id]?.source || state.workers[id]?.source === 'builtin');
+  return workerEntries()
+    .filter(([, w]) => w?.available || !w?.source || w?.source === 'builtin')
+    .map(([id]) => id);
 }
 
 export function taskById(id) {

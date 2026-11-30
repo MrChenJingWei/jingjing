@@ -11,7 +11,7 @@ import path from 'node:path';
 import { Worker as ThreadWorker } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 import { ROOT, SANDBOX_DIR, HOST, PORT } from './config.js';
-import { db, now, getSettings, pluginSettings, settingsRevision } from './db.js';
+import { db, now, getSettings, pluginSettings, settingsRevision, transaction } from './db.js';
 import { validateManifest, validateConfig, validateWorkerLimits, WORKER_DEFAULTS, WORKER_LIMIT_RANGES } from './plugin-spec.js';
 import { chat, demoTaskOutput, llmMode } from './llm.js';
 import { capabilityCatalog, capabilityLabels, normalizeCapabilityIds } from './capabilities.js';
@@ -327,14 +327,73 @@ export async function testWorker(id) {
   return workerDetection(descriptor);
 }
 
+function defaultWorkerSort(a, b) {
+  return (a.manifest.worker.cost ?? 3) - (b.manifest.worker.cost ?? 3)
+    || Number(b.source === 'builtin') - Number(a.source === 'builtin')
+    || String(a.id).localeCompare(String(b.id));
+}
+
+function workerPosition(row) {
+  return row && row.position !== null && row.position !== undefined && Number.isFinite(Number(row.position))
+    ? Number(row.position)
+    : null;
+}
+
+/** 按设置页顺序（position 优先，未排过序的按开销 → 内置 → id）列出未删除的 Worker。 */
+function orderedDescriptors() {
+  return [...workerRegistry.values()]
+    .filter((descriptor) => !isWorkerDeleted(descriptor.id))
+    .map((descriptor) => ({ descriptor, row: workerRow(descriptor.id) }))
+    .sort((a, b) => {
+      const pa = workerPosition(a.row);
+      const pb = workerPosition(b.row);
+      if (pa !== null && pb !== null && pa !== pb) return pa - pb;
+      if (pa !== null && pb === null) return -1;
+      if (pa === null && pb !== null) return 1;
+      return defaultWorkerSort(a.descriptor, b.descriptor);
+    });
+}
+
+/** 按给定的 id 列表保存 Worker 排序；没传到的活跃 Worker 保持原相对顺序接在末尾。 */
+export function reorderWorkers(ids = []) {
+  const current = orderedDescriptors().map((item) => item.descriptor.id);
+  const valid = new Set(current);
+  const next = [];
+  for (const raw of Array.isArray(ids) ? ids : []) {
+    const id = String(raw || '').trim();
+    if (valid.has(id) && !next.includes(id)) next.push(id);
+  }
+  for (const id of current) {
+    if (!next.includes(id)) next.push(id);
+  }
+  const stamp = now();
+  const upsert = db.prepare(`
+    INSERT INTO worker_configs(id, enabled, config, position, updated_at) VALUES(?, 1, '{}', ?, ?)
+    ON CONFLICT(id) DO UPDATE SET position = excluded.position, updated_at = excluded.updated_at
+  `);
+  transaction(() => {
+    next.forEach((id, index) => upsert.run(id, index, stamp));
+  });
+  return availability();
+}
+
+/** 上移或下移单个 Worker 一位。 */
+export function moveWorker(id, direction) {
+  const ids = orderedDescriptors().map((item) => item.descriptor.id);
+  const index = ids.indexOf(id);
+  const target = index + (direction === 'up' ? -1 : 1);
+  if (index < 0 || target < 0 || target >= ids.length) return availability();
+  [ids[index], ids[target]] = [ids[target], ids[index]];
+  return reorderWorkers(ids);
+}
+
 export function availability() {
   const out = {};
   const catalog = capabilityCatalog(getSettings());
-  for (const descriptor of workerRegistry.values()) {
-    if (isWorkerDeleted(descriptor.id)) continue;
+  const ordered = orderedDescriptors();
+  ordered.forEach(({ descriptor, row }, index) => {
     const { manifest } = descriptor;
     const detection = workerDetection(descriptor);
-    const row = workerRow(descriptor.id);
     const routing = workerRouting(descriptor);
     out[descriptor.id] = {
       available: detection.available,
@@ -348,6 +407,7 @@ export function availability() {
       // builtin：随 App 的核心 Worker；official：你维护的官方 Worker 插件；user：用户自己装的
       origin: descriptor.source === 'builtin' ? 'builtin' : descriptor.origin || 'user',
       enabled: row ? Boolean(row.enabled) : true,
+      order: index,
       abilities: manifest.worker.abilities,
       cost: manifest.worker.cost,
       keywords: manifest.worker.keywords,
@@ -360,14 +420,14 @@ export function availability() {
       configSchema: manifest.config || [],
       config: maskConfig(descriptor, workerConfig(descriptor))
     };
-  }
+  });
   return out;
 }
 
 /**
  * 给 Router / worker-routing 用的精简列表（含不可用的，由 routing 自己过滤）。
  * load：每个 Worker 现在在跑 / 排队多少（scheduler.workerLoad()），派活时用来挑空闲的那个；
- * 不传就是没有负载数据，选择逻辑退回到开销 + 来源 + id。
+ * 不传就是没有负载数据，选择逻辑按设置页从上到下的顺序（order）优先。
  */
 export function workerCatalog({ onlyAvailable = false, load = null } = {}) {
   return Object.entries(availability())
@@ -378,6 +438,7 @@ export function workerCatalog({ onlyAvailable = false, load = null } = {}) {
       description: item.description,
       notes: item.notes || '',
       available: item.available,
+      order: item.order,
       abilities: item.abilities,
       cost: item.cost,
       keywords: item.keywords,

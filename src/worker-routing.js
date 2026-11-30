@@ -118,9 +118,19 @@ export function loadOf(worker) {
   return ((Number(load.running) || 0) + (Number(load.queued) || 0)) / cap;
 }
 
-/** 一样空时谁更值得选：便宜的、内置的、id 靠前的。负载相同的时候才轮到它。 */
+function orderDiff(a, b) {
+  const hasA = a?.order !== null && a?.order !== undefined && Number.isFinite(Number(a.order));
+  const hasB = b?.order !== null && b?.order !== undefined && Number.isFinite(Number(b.order));
+  if (hasA && hasB) return Number(a.order) - Number(b.order);
+  if (hasA) return -1;
+  if (hasB) return 1;
+  return 0;
+}
+
+/** 一样空时谁更值得选：先按设置页从上到下的顺序，没顺序时按便宜的、内置的、id 靠前的。负载相同的时候才轮到它。 */
 function idlePreference(a, b) {
-  return (a?.cost ?? 3) - (b?.cost ?? 3)
+  return orderDiff(a, b)
+    || (a?.cost ?? 3) - (b?.cost ?? 3)
     || Number(b?.source === 'builtin') - Number(a?.source === 'builtin')
     || String(a?.id).localeCompare(String(b?.id));
 }
@@ -146,11 +156,11 @@ function loadNote(candidates, picked) {
 
 /**
  * 谁空谁上：先比负载（在跑 + 排队，按各自的并发上限归一）；
- * 一样空时挑开销低的、内置的，再按「最久没接活」，最后才按 id 保证结果稳定。
- * 没有负载数据（单测、插件直接调用）时会自然退化成「开销 → 来源 → id」。
+ * 一样空时按设置页从上到下的顺序（order）优先；没有顺序信息时再按开销、内置、最久没接活和 id 兜底。
  */
 function byPreference(a, b) {
   return loadOf(a) - loadOf(b)
+    || orderDiff(a, b)
     || (a.cost ?? 3) - (b.cost ?? 3)
     || Number(b.source === 'builtin') - Number(a.source === 'builtin')
     || String(a.load?.lastAt || '').localeCompare(String(b.load?.lastAt || ''))

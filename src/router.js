@@ -305,7 +305,7 @@ async function routeWithTools(clean, { sessionId, history, settings }) {
     '用户明确点名了某个 Worker 时，worker 填它，并在 evidence 里逐字引用那句原话；',
     '用户描述的是需要什么工具/能力（比如 git、docker）而不是 Worker 名字时，capability 填对应 id，worker 可以留空；',
     '不确定就不要猜，留空让宿主按能力和兜底决定。',
-    '可用的 Worker：',
+    '可用的 Worker（按优先级从高到低，都空闲时排在前面的优先）：',
     ...workers.map(describeWorker),
     ...(capabilities.length ? ['能力目录（capability 从这里选 id）：', ...capabilities.map((item) => `- ${item.id}：${item.label}${item.description ? `，${item.description}` : ''}`)] : []),
     ...(flows.length ? ['用户配置的工作流程：', ...flows.map((f) => `- ${f.id}：${f.name}${f.when ? `（触发词：${f.triggers?.length ? f.triggers.join('、') : f.when}）` : ''}`)] : [])

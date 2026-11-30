@@ -1,5 +1,5 @@
 // 设置 → Worker：执行器列表、兜底 Worker、分配规则。所有操作即时生效。
-import { $, state, changed, esc, toast, api, uploadPlugin, workerLabel, workerIds, ABILITY_LABEL } from './core.js';
+import { $, state, changed, esc, toast, api, uploadPlugin, workerLabel, workerEntries, workerIds, ABILITY_LABEL } from './core.js';
 import { icon, openDialog, ask } from './ui.js';
 
 const WORKER_LIMIT_FIELDS = [
@@ -118,8 +118,8 @@ function renderFallbackSelect() {
   const select = $('#fallback-worker');
   if (!select || document.activeElement === select) return;
   const current = state.settings?.fallbackWorker || '';
-  const entries = Object.entries(state.workers || {}).filter(([, w]) => w.enabled);
-  const options = [['', '自动（最便宜的文本 Worker）'], ...entries.map(([id, w]) => [id, `${w.label || id}${w.available ? '' : '（现在用不了）'}`])];
+  const entries = workerEntries().filter(([, w]) => w.enabled);
+  const options = [['', '自动（按顺序挑空闲的文本 Worker）'], ...entries.map(([id, w]) => [id, `${w.label || id}${w.available ? '' : '（现在用不了）'}`])];
   if (current && !entries.some(([id]) => id === current)) options.push([current, `${workerLabel(current)}（已停用，会按自动选）`]);
   select.innerHTML = options.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join('');
   select.value = current;
@@ -128,8 +128,8 @@ function renderFallbackSelect() {
 function renderWorkerList() {
   const box = $('#worker-grid');
   if (!box) return;
-  const entries = Object.entries(state.workers || {});
-  box.innerHTML = entries.map(([key, w]) => {
+  const entries = workerEntries();
+  box.innerHTML = entries.map(([key, w], index) => {
     const abilities = (w.abilities || []).map((a) => ABILITY_LABEL[a] || a).join(' · ');
     // 内置和官方 Worker 随静静发布，只能停用；自己装的插件才能删除。
     const removable = w.origin !== 'builtin' && w.origin !== 'official';
@@ -141,13 +141,16 @@ function renderWorkerList() {
     const line = `<small>${esc(reason || [w.detail, caps, abilities].filter(Boolean).join(' · '))}</small>`;
     const id = esc(key);
     return `
-      <div class="lrow ${cls}" title="${esc([w.description, w.notes ? `本机补充：${w.notes}` : ''].filter(Boolean).join('\n'))}">
+      <div class="lrow is-sortable ${cls}" draggable="true" data-worker-id="${id}" title="${esc([w.description, w.notes ? `本机补充：${w.notes}` : ''].filter(Boolean).join('\n'))}">
+        <span class="lrow-order" title="拖动或点右侧箭头调整优先级">${index + 1}</span>
         <span class="glyph">${esc(w.glyph || '工')}</span>
         <div class="lrow-main">
           <b>${esc(w.label || key)}<span class="badge">${esc(ORIGIN[w.origin] || 'Worker 插件')}</span></b>
           ${line}
         </div>
         <div class="lrow-actions">
+          <button type="button" class="icon-btn sm" data-worker-move="up" data-id="${id}" title="上移（提高优先级）" ${index === 0 ? 'disabled' : ''}>${icon('up', 'sm')}</button>
+          <button type="button" class="icon-btn sm" data-worker-move="down" data-id="${id}" title="下移（降低优先级）" ${index === entries.length - 1 ? 'disabled' : ''}>${icon('down', 'sm')}</button>
           <button type="button" class="btn xs" data-worker-config="${id}">配置</button>
           <button type="button" class="btn xs" data-worker-test="${id}">检测</button>
           ${removable ? `<button type="button" class="icon-btn sm danger" data-worker-delete="${id}" title="删除">${icon('trash', 'sm')}</button>` : ''}
@@ -240,6 +243,23 @@ function configureWorker(id) {
 }
 
 $('#worker-grid')?.addEventListener('click', async (event) => {
+  const move = event.target.closest('[data-worker-move]');
+  if (move) {
+    move.disabled = true;
+    try {
+      const data = await api(`/api/workers/${encodeURIComponent(move.dataset.id)}/move`, {
+        method: 'POST',
+        body: { direction: move.dataset.workerMove }
+      });
+      state.workers = data.workers;
+      changed('workers');
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      move.disabled = false;
+    }
+    return;
+  }
   const config = event.target.closest('[data-worker-config]');
   if (config) { configureWorker(config.dataset.workerConfig); return; }
   const test = event.target.closest('[data-worker-test]');
@@ -288,6 +308,72 @@ $('#worker-grid')?.addEventListener('change', async (event) => {
     // 比如必填配置还没填：开关退回原位，提示去「配置」里补上。
     input.checked = !enabled;
     input.disabled = false;
+    toast(err.message);
+  }
+});
+
+// 拖拽排序：松手后把完整顺序写回主机。
+let draggingWorkerId = null;
+function clearDropMarks() {
+  $('#worker-grid')?.querySelectorAll('.is-dragging, .is-drop-before, .is-drop-after')
+    .forEach((el) => el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after'));
+}
+
+$('#worker-grid')?.addEventListener('dragstart', (event) => {
+  if (event.target.closest('button, input, select, textarea, a')) {
+    event.preventDefault();
+    return;
+  }
+  const row = event.target.closest('[data-worker-id]');
+  if (!row) return;
+  draggingWorkerId = row.dataset.workerId;
+  row.classList.add('is-dragging');
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', draggingWorkerId);
+  }
+});
+
+$('#worker-grid')?.addEventListener('dragover', (event) => {
+  if (!draggingWorkerId) return;
+  const row = event.target.closest('[data-worker-id]');
+  if (!row || row.dataset.workerId === draggingWorkerId) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+  const rect = row.getBoundingClientRect();
+  const after = event.clientY > rect.top + rect.height / 2;
+  $('#worker-grid')?.querySelectorAll('.is-drop-before, .is-drop-after')
+    .forEach((el) => el.classList.remove('is-drop-before', 'is-drop-after'));
+  row.classList.add(after ? 'is-drop-after' : 'is-drop-before');
+});
+
+$('#worker-grid')?.addEventListener('dragend', () => {
+  draggingWorkerId = null;
+  clearDropMarks();
+});
+
+$('#worker-grid')?.addEventListener('drop', async (event) => {
+  if (!draggingWorkerId) return;
+  event.preventDefault();
+  const sourceId = draggingWorkerId;
+  const targetRow = event.target.closest('[data-worker-id]');
+  const after = targetRow?.classList.contains('is-drop-after');
+  draggingWorkerId = null;
+  clearDropMarks();
+  if (!targetRow || targetRow.dataset.workerId === sourceId) return;
+  const ids = workerEntries().map(([id]) => id);
+  const from = ids.indexOf(sourceId);
+  if (from < 0) return;
+  ids.splice(from, 1);
+  let to = ids.indexOf(targetRow.dataset.workerId);
+  if (to < 0) return;
+  if (after) to += 1;
+  ids.splice(to, 0, sourceId);
+  try {
+    const data = await api('/api/workers/order', { method: 'PUT', body: { ids } });
+    state.workers = data.workers;
+    changed('workers');
+  } catch (err) {
     toast(err.message);
   }
 });

@@ -81,7 +81,33 @@ test('便宜的 Worker 忙时，简单的写文件也能落到空闲的编码 Ag
   assert.match(picked.note, /「文件生成」/);
 });
 
-test('全闲时按「最久没接活」轮转，不再永远压在一个 Worker 上', () => {
+test('全闲时有显式顺序（order）的按从上到下优先级派活；忙的让给空闲的', () => {
+  const workbuddyFirst = coder('workbuddy', 'WorkBuddy', {
+    source: 'plugin',
+    cost: 5,
+    order: 0,
+    load: { running: 0, queued: 0, concurrency: 1, lastAt: '2026-11-30T09:00:00Z' }
+  });
+  const agySecond = coder('agy', 'Antigravity CLI', {
+    source: 'builtin',
+    cost: 4,
+    order: 1,
+    load: { running: 0, queued: 0, concurrency: 1, lastAt: '' }
+  });
+
+  // 都空闲：排在上面的插件 Worker 优先，不被更便宜、内置或「更久没接活」反超。
+  const idlePick = pickWorker({ text: '修复登录页的 bug', workers: [agySecond, workbuddyFirst] });
+  assert.equal(idlePick.worker, 'workbuddy');
+  assert.equal(idlePick.note, '');
+
+  // 排第一的忙、排第二的空闲：空闲优先，且说明高优先级的正在忙。
+  const workbuddyBusy = { ...workbuddyFirst, load: { running: 1, queued: 0, concurrency: 1 } };
+  const busyPick = pickWorker({ text: '修复登录页的 bug', workers: [workbuddyBusy, agySecond] });
+  assert.equal(busyPick.worker, 'agy');
+  assert.match(busyPick.note, /「WorkBuddy」1 个在跑，这次交给空闲的/);
+});
+
+test('全闲且没有顺序信息时按「最久没接活」兜底轮转', () => {
   const agyUsed = coder('agy', 'Antigravity CLI', { load: { running: 0, queued: 0, concurrency: 1, lastAt: '2026-11-30T03:00:00Z' } });
   const claudeUsed = coder('claude', 'Claude Code', { load: { running: 0, queued: 0, concurrency: 1, lastAt: '2026-11-30T02:00:00Z' } });
   const dshNever = coder('dsh', 'DeepSeek Harness', { load: { running: 0, queued: 0, concurrency: 1, lastAt: '' } });
@@ -190,7 +216,21 @@ test('负载 = 在跑 + 排队（只跟踪的不算），派活时挑空闲的�
   assert.equal(after.queued, 0);
   assert.ok(after.lastAt, '跑过的 Worker 记下最近一次接活');
   assert.equal(scheduler.getTask(first.id).status, 'done');
-  // 下一张编码任务轮到从没接活的 dsh，而不是刚跑完的 claude。
+  // 都空闲后，按 Worker 列表从上到下的顺序优先（当前 claude 在 dsh 上面）。
   const next = pickWorker({ text: '修复登录页的 bug', workers: workers.workerCatalog({ load: scheduler.workerLoad() }) });
-  assert.equal(next.worker, 'dsh');
+  assert.equal(next.worker, 'claude');
+
+  // 把 dsh 上移到 claude 上面：列表顺序和全闲派活优先级一起变。
+  const moved = workers.moveWorker('dsh', 'up');
+  assert.deepEqual(Object.keys(moved), ['dsh', 'claude']);
+  assert.equal(moved.dsh.order, 0);
+  assert.equal(moved.claude.order, 1);
+  const afterMove = pickWorker({ text: '修复登录页的 bug', workers: workers.workerCatalog({ load: scheduler.workerLoad() }) });
+  assert.equal(afterMove.worker, 'dsh');
+
+  // reorderWorkers 支持一次性拖拽重排，并持久化到数据库。
+  const reordered = workers.reorderWorkers(['claude', 'dsh']);
+  assert.deepEqual(Object.keys(reordered), ['claude', 'dsh']);
+  const afterReorder = pickWorker({ text: '修复登录页的 bug', workers: workers.workerCatalog({ load: scheduler.workerLoad() }) });
+  assert.equal(afterReorder.worker, 'claude');
 });

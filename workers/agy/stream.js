@@ -1,5 +1,41 @@
 // 解析 `agy -p --output-format stream-json` 的逐行 JSON 事件（NDJSON）。
-// 事件形状（1.5.x）：init / step_update / result；result 就是 --output-format json 的那份结果对象。
+// agy 1.5.x 实际输出嵌套结构：{"event":"init"|"step_update"|"result","init"|...:{...}}；
+// 同时兼容旧/扁平结构：{"type":"init"|"step_update"|"result",...}。
+
+/** 事件类型：兼容 {"event":"..."} 和 {"type":"..."}。 */
+export function eventKind(event) {
+  return String(event?.event || event?.type || '');
+}
+
+/** 拆出 init 负载。 */
+export function extractInit(event) {
+  if (event?.init && typeof event.init === 'object') return event.init;
+  return event && typeof event === 'object' ? event : {};
+}
+
+/** 拆出 step_update 负载。 */
+export function extractStep(event) {
+  if (event?.step_update && typeof event.step_update === 'object') return event.step_update;
+  return event && typeof event === 'object' ? event : {};
+}
+
+/** 拆出 result 负载（匹配 --output-format json 的结果对象）。 */
+export function extractResult(event) {
+  if (event?.result && typeof event.result === 'object') return event.result;
+  return event && typeof event === 'object' ? event : null;
+}
+
+/** 从任意事件里取出 conversation_id。 */
+export function extractConversationId(event) {
+  if (!event || typeof event !== 'object') return '';
+  return String(
+    event.conversation_id
+    || event.result?.conversation_id
+    || event.step_update?.conversation_id
+    || event.init?.conversation_id
+    || ''
+  ).trim();
+}
 
 /** 按行切分 stdout，把每行 JSON 交给 onEvent；不是 JSON 的行忽略。 */
 export function createLineParser(onEvent) {
@@ -35,13 +71,32 @@ const short = (value, n = 60) => {
 
 const baseName = (file) => String(file || '').split(/[\\/]/).filter(Boolean).pop() || file;
 
+function paramCommand(input = {}) {
+  return input.command || input.CommandLine || '';
+}
+
+function paramPath(input = {}) {
+  return input.file_path || input.path || input.Path || input.TargetFile || input.AbsolutePath || input.DirectoryPath || input.SearchPath || '';
+}
+
 /** 一次工具调用写成一句人能看懂的进度；没有值得显示的内容时返回 null。 */
 export function describeTool(name, input = {}) {
-  const detail = short(input.command || input.file_path || input.path || input.query || '', 60);
+  const cmd = paramCommand(input);
+  const file = paramPath(input);
+  const detail = short(cmd || file || input.query || input.Query || '', 60);
   switch (name) {
     case 'run_command': return detail ? `运行 ${detail}` : null;
-    case 'write_file': return input.file_path || input.path ? `写入 ${baseName(input.file_path || input.path)}` : null;
-    case 'read_file': return input.file_path || input.path ? `读取 ${baseName(input.file_path || input.path)}` : null;
+    case 'write_file':
+    case 'write_to_file':
+      return file ? `写入 ${baseName(file)}` : null;
+    case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
+    case 'sed_file':
+      return file ? `编辑 ${baseName(file)}` : null;
+    case 'read_file':
+    case 'view_file':
+      return file ? `读取 ${baseName(file)}` : null;
     default: return name ? `使用 ${name}` : null;
   }
 }
@@ -49,12 +104,18 @@ export function describeTool(name, input = {}) {
 /** 一条事件对应的进度文字；init 报启动，step_update 报它在干什么，其余的交给调用方。 */
 export function describeStep(event) {
   if (!event || typeof event !== 'object') return null;
-  if (event.type === 'init') {
-    const model = event.model ? `（${event.model}）` : '';
+  const kind = eventKind(event);
+  if (kind === 'init') {
+    const info = extractInit(event);
+    const model = info.model || event.model ? `（${info.model || event.model}）` : '';
     return `Antigravity 已启动${model}，正在读取上下文…`;
   }
-  if (event.type !== 'step_update') return null;
+  if (kind !== 'step_update') return null;
+  const step = extractStep(event);
+  if (step.step_type && step.step_type !== 'tool') return null;
   // 只报「开始做」，做完的那条不再重复一遍；不同版本 state 的写法不一样，按关键词认。
-  if (/complete|success|fail|error|cancel/i.test(String(event.state || ''))) return null;
-  return describeTool(String(event.tool_name || ''), event.tool_info?.parameters || {});
+  if (/done|complete|success|fail|error|cancel/i.test(String(step.state || ''))) return null;
+  const toolName = String(step.tool_name || step.tool_info?.name || '');
+  if (!toolName) return null;
+  return describeTool(toolName, step.tool_info?.parameters || {});
 }

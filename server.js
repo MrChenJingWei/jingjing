@@ -13,7 +13,7 @@ import * as people from './src/people.js';
 import * as scheduler from './src/scheduler.js';
 import * as router from './src/router.js';
 import * as channels from './src/channels.js';
-import { availability, testWorker, saveWorkerConfig, isShippedWorker, unhideShippedWorkers, loadBuiltinWorkers, defaultWorker } from './src/workers.js';
+import { availability, testWorker, saveWorkerConfig, moveWorker, reorderWorkers, isShippedWorker, unhideShippedWorkers, loadBuiltinWorkers, defaultWorker } from './src/workers.js';
 import { capabilityCatalog } from './src/capabilities.js';
 import * as workerRules from './src/worker-rules.js';
 import * as workflows from './src/workflows.js';
@@ -1004,22 +1004,36 @@ async function handleRequest(req, res) {
       }
     }
 
-    const workerMatch = pathname.match(/^\/api\/workers\/([^/]+)(?:\/test)?$/);
+    if (pathname === '/api/workers/order' && req.method === 'PUT') {
+      const body = await readBody(req);
+      if (!Array.isArray(body.ids)) return json(res, 400, { error: '请传入 Worker 顺序列表（ids）' });
+      const workers = reorderWorkers(body.ids);
+      bus.emit('workers/updated', { workers });
+      return json(res, 200, { workers });
+    }
+
+    const workerMatch = pathname.match(/^\/api\/workers\/([^/]+)(?:\/(test|move))?$/);
     if (workerMatch) {
       const id = decodeURIComponent(workerMatch[1]);
-      const isTest = pathname.endsWith('/test');
-      if (req.method === 'PUT' && !isTest) {
+      const action = workerMatch[2];
+      if (req.method === 'PUT' && !action) {
         const body = await readBody(req);
         saveWorkerConfig(id, body);
         const workers = availability();
         bus.emit('workers/updated', { workers });
         return json(res, 200, { workers });
       }
-      if (req.method === 'POST' && isTest) {
+      if (req.method === 'POST' && action === 'test') {
         const result = await testWorker(id);
         return json(res, 200, result);
       }
-      if (req.method === 'DELETE' && !isTest) {
+      if (req.method === 'POST' && action === 'move') {
+        const body = await readBody(req);
+        const workers = moveWorker(id, body.direction === 'up' ? 'up' : 'down');
+        bus.emit('workers/updated', { workers });
+        return json(res, 200, { workers });
+      }
+      if (req.method === 'DELETE' && !action) {
         if (isShippedWorker(id)) {
           return json(res, 400, { error: '内置和官方 Worker 不能删除，不用的话在设置里关掉开关即可。' });
         }

@@ -442,7 +442,7 @@ export async function classify(text, { history = [], workers = [], workflows = [
     'worker 仅在 intent=task 且用户明确点名、或从下面的列表里看得很清楚时填写；不确定就留空，让宿主按能力兜底。',
     'evidence 必须逐字引用用户原话里能支持你选择 worker/capability 的片段；没有明确依据就留空。',
     'capability 仅在 intent=task 且用户说的是需要什么工具/能力（比如 git、docker）而不是 Worker 名字时填写，从下面的能力目录里选 id，否则留空。',
-    '可用 Worker：',
+    '可用 Worker（按优先级从高到低，都空闲时排在前面的优先）：',
     ...(workers.length
       ? workers.map(describeWorker)
       : ['-（当前没有可用的 Worker，worker 留空）']),

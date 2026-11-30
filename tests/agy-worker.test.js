@@ -241,3 +241,88 @@ test('失败：打印超时、模型写错、没有结果、被停止', async ()
   const stopped = await execute({ prompt: 'x' }, aborted.ctx);
   assert.equal(stopped.status, 'cancelled');
 });
+
+test('兼容 agy 1.5.x 真实嵌套 stream-json 格式：init / step_update / result 与权限拦截', async () => {
+  const realInit = line({
+    event: 'init',
+    conversation_id: 'conv-real-1',
+    init: { cwd: '/tmp/ws', model: 'gemini-4-neon', tools: ['run_command', 'write_file'] }
+  });
+  const userStep = line({
+    event: 'step_update',
+    step_update: { conversation_id: 'conv-real-1', step_index: 0, state: 'DONE', step_type: 'user_input' }
+  });
+  const toolActive = line({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-real-1',
+      step_index: 1,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'write_file',
+      tool_info: { name: 'write_file', parameters: { Path: '/tmp/ws/a.js' } }
+    }
+  });
+  const toolDone = line({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-real-1',
+      step_index: 1,
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'write_file',
+      tool_info: { name: 'write_file', parameters: { Path: '/tmp/ws/a.js' } }
+    }
+  });
+  const deniedTool = line({
+    event: 'step_update',
+    step_update: {
+      conversation_id: 'conv-real-1',
+      step_index: 2,
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      tool_info: {
+        name: 'run_command',
+        result: {
+          error: 'Denied permission to run command:\ngit status && rg timezone src/\nDo not attempt to circumvent this denial.'
+        }
+      }
+    }
+  });
+  const delta = line({
+    event: 'step_update',
+    step_update: { conversation_id: 'conv-real-1', step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: '我先查一下' }
+  });
+  const realResult = line({
+    event: 'result',
+    result: {
+      conversation_id: 'conv-real-1',
+      status: 'SUCCESS',
+      response: '我先查一下时区相关代码。\n',
+      duration_seconds: 14.8,
+      num_turns: 1,
+      usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+      denied_actions: [{ action: 'command', display_name: 'Bash' }]
+    }
+  });
+
+  const { ctx, emitted, checkpoints } = fakeCtx({
+    outputs: [{ chunks: [realInit, userStep, toolActive, toolDone, deniedTool, delta, realResult] }]
+  });
+  const out = await execute({ prompt: '修复时区校验' }, ctx);
+
+  assert.equal(out.status, 'done');
+  assert.equal(out.summary, '我先查一下时区相关代码。');
+  assert.equal(out.sessionId, 'conv-real-1');
+  assert.equal(out.tokens, 120);
+  assert.deepEqual(checkpoints, [{ sessionId: 'conv-real-1' }]);
+  assert.deepEqual(emitted, [
+    'Antigravity 启动中…',
+    'Antigravity 已启动（gemini-4-neon），正在读取上下文…',
+    '写入 a.js'
+  ]);
+  assert.deepEqual(out.permissionDenials, [
+    { tool_name: 'Bash', tool_input: { command: 'git status && rg timezone src/' } }
+  ]);
+});

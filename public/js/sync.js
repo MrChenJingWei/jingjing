@@ -162,6 +162,12 @@ export function connectEvents() {
     changed('settings');
   });
 
+  on('workers/updated', ({ workers }) => {
+    if (!workers) return;
+    state.workers = workers;
+    changed('workers');
+  });
+
   // 拍板时选了「以后这类都交给它」会新建一条分配规则。
   on('worker-rules/updated', ({ rules }) => {
     if (!Array.isArray(rules)) return;

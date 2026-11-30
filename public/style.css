@@ -961,6 +961,11 @@ html[data-theme="dark"] .switch::after { background: #eae6dc; }
 .lrow-main small.is-error, .lrow-main .is-error { color: var(--danger); font-style: normal; }
 .lrow-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .lrow-order { width: 18px; flex: none; font-size: 12px; color: var(--faint); text-align: center; }
+.lrow.is-sortable { cursor: grab; position: relative; }
+.lrow.is-sortable:active { cursor: grabbing; }
+.lrow.is-dragging { opacity: .45; }
+.lrow.is-drop-before { box-shadow: inset 0 2px 0 0 var(--accent); }
+.lrow.is-drop-after { box-shadow: inset 0 -2px 0 0 var(--accent); }
 .wdot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
 .lrow.is-off .wdot { background: var(--faint); }
 .lrow.is-unavailable .wdot { background: var(--danger); }

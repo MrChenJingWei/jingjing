@@ -2,13 +2,24 @@
 // agy 是 Google Antigravity 的命令行 Agent：--output-format stream-json 给逐行事件，
 // --conversation <id> 接着上次的会话；第一次用要先在终端里跑一次 agy 完成登录，
 // 无头模式不读桌面 App 的登录状态。
-import { createLineParser, describeStep } from './stream.js';
+import { createLineParser, describeStep, eventKind, extractStep, extractResult, extractConversationId } from './stream.js';
 
 // 被权限拦下的那一步：换成宿主认识的工具名和参数，宿主才能算出「要放开什么」。
-const TOOL_TO_PERMISSION = { run_command: 'Bash', write_file: 'Write', edit_file: 'Edit', read_file: 'Read' };
+const TOOL_TO_PERMISSION = {
+  run_command: 'Bash',
+  write_file: 'Write',
+  write_to_file: 'Write',
+  edit_file: 'Edit',
+  replace_file_content: 'Edit',
+  multi_replace_file_content: 'Edit',
+  sed_file: 'Edit',
+  read_file: 'Read',
+  view_file: 'Read'
+};
 const ACTION_TO_PERMISSION = { command: 'Bash', write_file: 'Write', edit_file: 'Edit', read_file: 'Read' };
 const PARAM_KEY = { Bash: 'command', Write: 'file_path', Edit: 'file_path', Read: 'file_path' };
 const DENIED_RE = /permission|denied|not allowed|no permission/i;
+const DENIED_CMD_RE = /denied permission to run command:\s*\n?([^\n]+)/i;
 const BASH_RULE_RE = /^Bash(?:\(([^()]*)\))?$/;
 
 export function detect(config, { which } = {}) {
@@ -117,6 +128,22 @@ export function argsFor(task, ctx, { prompt = promptFor(task, ctx), conversation
 
 /* -------------------------------- 结果 -------------------------------- */
 
+function collectStrings(value, depth = 0, out = []) {
+  if (!value || depth > 3) return out;
+  if (typeof value === 'string') {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, depth + 1, out);
+  } else if (typeof value === 'object') {
+    for (const item of Object.values(value)) collectStrings(item, depth + 1, out);
+  }
+  return out;
+}
+
+function denialMessage(info = {}) {
+  return collectStrings([info.error, info.result, info.output]).join('\n');
+}
+
 /**
  * 被拦下的操作 → 宿主认识的形状 { tool_name, tool_input }。
  * 逐行的 step 里带着参数（命令、文件），能照着换算成具体的放开规则；
@@ -133,16 +160,30 @@ export function collectDenials(envelope = {}, events = []) {
     out.push({ tool_name: tool, tool_input: value });
   };
   for (const event of events) {
-    const info = event?.tool_info;
-    if (!info?.error) continue;
-    const message = typeof info.error === 'string'
-      ? info.error
-      : `${info.error.type || ''} ${info.error.message || ''}`;
-    if (!DENIED_RE.test(message)) continue;
-    const tool = TOOL_TO_PERMISSION[event.tool_name];
+    const step = extractStep(event);
+    const info = step?.tool_info;
+    if (!info) continue;
+    const message = denialMessage(info);
+    if (!message || !DENIED_RE.test(message)) continue;
+    const toolName = step.tool_name || info.name;
+    const tool = TOOL_TO_PERMISSION[toolName] || (DENIED_CMD_RE.test(message) ? 'Bash' : null);
     if (!tool) continue;
     const params = info.parameters || {};
-    const value = String(params.command || params.file_path || params.path || '').trim().slice(0, 600);
+    let value = String(
+      params.command
+      || params.CommandLine
+      || params.file_path
+      || params.path
+      || params.Path
+      || params.TargetFile
+      || params.AbsolutePath
+      || ''
+    ).trim();
+    if (!value && tool === 'Bash') {
+      const match = DENIED_CMD_RE.exec(message);
+      if (match) value = String(match[1] || '').trim();
+    }
+    value = value.slice(0, 600);
     add(tool, value ? { [PARAM_KEY[tool]]: value } : {});
   }
   if (out.length) return out;
@@ -158,7 +199,8 @@ function parseEnvelope(stdout) {
   if (!text) return null;
   try {
     const value = JSON.parse(text);
-    return value && typeof value === 'object' ? value : null;
+    if (!value || typeof value !== 'object') return null;
+    return eventKind(value) === 'result' ? extractResult(value) : value;
   } catch {
     return null;
   }
@@ -169,8 +211,9 @@ async function runOnce(bin, args, ctx, remember) {
   let final = null;
   const parser = createLineParser((event) => {
     events.push(event);
-    if (event.type === 'result') final = event;
-    if (event.conversation_id) remember(event.conversation_id);
+    if (eventKind(event) === 'result') final = extractResult(event);
+    const cid = extractConversationId(event);
+    if (cid) remember(cid);
     const text = describeStep(event);
     if (text) ctx.emit?.(text);
   });

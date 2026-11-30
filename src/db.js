@@ -262,6 +262,8 @@ ensureColumn('worker_configs', 'limits', 'TEXT');
 ensureColumn('worker_configs', 'notes', 'TEXT');
 // routing：本机给这个 Worker 加的别名/能力（{ aliases: [], capabilities: { add: [], remove: [] } }）。
 ensureColumn('worker_configs', 'routing', 'TEXT');
+// position：在设置 → Worker 里的排列顺序（越小越靠前）；同负载（都空闲）时按这个顺序优先派活。
+ensureColumn('worker_configs', 'position', 'INTEGER');
 ensureColumn('worker_rules', 'pattern_mode', 'TEXT');
 ensureColumn('tasks', 'workflow_id', 'TEXT');
 ensureColumn('messages', 'meta', 'TEXT');

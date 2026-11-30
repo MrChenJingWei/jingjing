@@ -118,11 +118,12 @@ export function inferKind(text) {
   return /(worker|执行器|agent|cli|命令行|干活|执行任务)/i.test(String(text || '')) ? 'worker' : 'source';
 }
 
-/** 有能写代码的 Worker 就让它写（最便宜的那个）；没有但接了云端模型就让模型直接生成。 */
+/** 有能写代码的 Worker 就让它写（按设置页顺序优先）；没有但接了云端模型就让模型直接生成。 */
 export function writerFor() {
   const code = workerCatalog()
     .filter((w) => w.available !== false && (w.abilities || []).includes('code'))
-    .sort((a, b) => (a.cost ?? 3) - (b.cost ?? 3)
+    .sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity)
+      || (a.cost ?? 3) - (b.cost ?? 3)
       || Number(b.source === 'builtin') - Number(a.source === 'builtin')
       || String(a.id).localeCompare(String(b.id)))[0];
   if (code) return { mode: 'agent', worker: code.id, label: code.label };
