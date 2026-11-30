@@ -2,7 +2,7 @@
 import { state, changed, toast, api, upsertTask, taskById } from './core.js';
 import { setConnectionLive, updateBadges } from './shell.js';
 import { noteIncoming } from './chat.js';
-import { refreshTaskDetail, removeTask } from './tasks.js';
+import { refreshTaskDetail, removeTask, appendTaskActivity } from './tasks.js';
 import { loadCategories, refreshCategory } from './classify.js';
 
 const ALL_TOPICS = ['settings', 'workers', 'workerRules', 'tasks', 'approvals', 'messages', 'memories', 'rules', 'workflows', 'drafts', 'plugins', 'stats', 'channels', 'mind', 'categories'];
@@ -109,6 +109,10 @@ export function connectEvents() {
     if (!task) return;
     task.progress = message;
     changed('progress');
+  });
+
+  on('task/activity', ({ taskId, item, update }) => {
+    appendTaskActivity(taskId, item, Boolean(update));
   });
 
   on('task/deleted', ({ id }) => removeTask(id));

@@ -792,6 +792,46 @@ export function refreshTaskDetail(id) {
   if (state.drawerTaskId === id) loadDetail(id, 'drawer');
 }
 
+/** 收到 Worker 实时活动事件：增量更新缓存和当前打开的工作面板，不整块闪烁。 */
+export function appendTaskActivity(taskId, item, update = false) {
+  if (!taskId || !item) return;
+  const cached = detailCache.get(taskId);
+  if (cached) {
+    const list = Array.isArray(cached.activity) ? cached.activity : (cached.activity = []);
+    const idx = list.findIndex((entry) => entry.id === item.id);
+    if (idx >= 0) list[idx] = item;
+    else {
+      list.push(item);
+      if (list.length > 200) list.splice(0, list.length - 200);
+    }
+  }
+  const containers = [$('#task-pane'), $('#drawer')].filter((el) => el && !el.hidden && el.dataset.taskId === taskId);
+  for (const container of containers) {
+    const badge = container.querySelector(`[data-panel-count="${CSS.escape(taskId)}"]`);
+    if (badge && cached?.activity?.length) badge.textContent = String(cached.activity.length);
+    const feed = container.querySelector(`[data-wpanel-feed="${CSS.escape(taskId)}"]`);
+    if (!feed) continue;
+    feed.querySelector('.wpanel-empty')?.remove();
+    const html = activityItemHtml(item);
+    const existing = feed.querySelector(`[data-activity-id="${CSS.escape(String(item.id))}"]`);
+    if (existing) {
+      const wasOpen = existing.querySelector('details')?.open;
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html.trim();
+      const nextEl = tpl.content.firstElementChild;
+      if (wasOpen) {
+        const det = nextEl?.querySelector('details');
+        if (det) det.open = true;
+      }
+      if (nextEl) existing.replaceWith(nextEl);
+    } else if (!update) {
+      const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 120;
+      feed.insertAdjacentHTML('beforeend', html);
+      if (nearBottom) container.scrollTop = container.scrollHeight;
+    }
+  }
+}
+
 const RELAY_EVENT = { received: '收到回执', waiting_approval: '推了拍板卡片', done: '说做完了', failed: '说没做成', cancelled: '说停下了', result: '发了结果', chat: '回了一句' };
 
 function eventDetail(e) {
@@ -849,7 +889,13 @@ function runsHtml(runs = []) {
 // 内容分三个页签：概览（拍板、结果、接着做、属性）· 指令与执行 · 记录。属性一行一项，操作收进行内的小菜单。
 
 const detailTabs = new Map();
-const TABS = [['overview', '概览'], ['exec', '指令与执行'], ['log', '记录']];
+const TABS = [['overview', '概览'], ['panel', '工作面板'], ['exec', '指令与执行'], ['log', '记录']];
+const PERM_LABEL = { read: '只读', edit: '可改文件', full: '改文件和跑命令' };
+const PERM_OPTIONS = [
+  ['read', '只读（要改或跑命令时问我）'],
+  ['edit', '可改文件（写/改文件直接放行）'],
+  ['full', '改文件和跑命令（Bash 与改文件都放行）']
+];
 
 function statusControl(task) {
   if (task.status !== 'done') return statusPill(task.status, task.outcome);
@@ -915,7 +961,7 @@ function overviewTab(task, pending, links) {
   return `
     ${pending ? `<section class="dsec">${approvalBlock(task, pending)}</section>` : ''}
     ${task.status === 'running' ? `
-      <section class="dsec"><div class="dbox progress-box"><span class="spinner"></span><span data-progress-text="${id}">${esc(task.progress || '执行中，等 Worker 回传进度…')}</span>${elapsedHtml(task)}</div></section>` : ''}
+      <section class="dsec"><div class="dbox progress-box"><span class="spinner"></span><span data-progress-text="${id}">${esc(task.progress || '执行中，等 Worker 回传进度…')}</span>${elapsedHtml(task)}<span class="grow"></span><button type="button" class="link-btn" data-action="detail-tab" data-id="${id}" data-tab="panel">查看工作面板 →</button></div></section>` : ''}
     ${task.result ? `
       <section class="dsec">
         <div class="result-card ${task.status === 'failed' ? 'is-error' : ''}">
@@ -932,6 +978,87 @@ function overviewTab(task, pending, links) {
       ${execProp(task)}
       ${task.workflow_id ? prop('流程', esc(workflowById(task.workflow_id)?.name || '已移除')) : ''}
     </section>`;
+}
+
+function stepDurationText(ms) {
+  if (!Number.isFinite(Number(ms)) || Number(ms) <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
+}
+
+function activityItemHtml(item) {
+  const state = item.state || 'done';
+  const kind = item.kind || 'status';
+  const took = stepDurationText(item.duration_ms);
+  const title = item.title || item.tool || '执行步骤';
+  const hasDetail = Boolean(item.input || item.output);
+  const openByDefault = state === 'denied' || state === 'error' || (state === 'running' && Boolean(item.input));
+
+  if (kind === 'text') {
+    return `
+      <div class="wstep is-text" data-activity-id="${esc(item.id)}">
+        <div class="wstep-head">
+          <span class="wstep-dot" data-state="done"></span>
+          <span class="wstep-tag">说明</span>
+          <span class="wstep-title">${esc(title)}</span>
+          <span class="wstep-meta">${clock(item.updated_at || item.created_at)}</span>
+        </div>
+        ${item.output && item.output !== title ? `<div class="wstep-text">${esc(item.output)}</div>` : ''}
+      </div>`;
+  }
+
+  return `
+    <div class="wstep is-${esc(kind)} is-state-${esc(state)}" data-activity-id="${esc(item.id)}">
+      <div class="wstep-head">
+        ${state === 'running' ? '<span class="spinner xs"></span>' : `<span class="wstep-dot" data-state="${esc(state)}"></span>`}
+        ${item.tool ? `<span class="wstep-tag">${esc(item.tool)}</span>` : kind === 'denial' ? '<span class="wstep-tag is-warn">权限拦截</span>' : kind === 'init' ? '<span class="wstep-tag">启动</span>' : ''}
+        <span class="wstep-title">${esc(title)}</span>
+        <span class="wstep-meta">${took ? `${esc(took)} · ` : ''}${clock(item.updated_at || item.created_at)}</span>
+      </div>
+      ${hasDetail ? `
+        <details class="wstep-detail" ${openByDefault ? 'open' : ''}>
+          <summary>${state === 'denied' ? '查看被拦截详情' : state === 'error' ? '查看报错详情' : item.output ? '查看输入与输出' : '查看参数'}</summary>
+          ${item.input ? `<div class="wstep-block"><span class="wstep-block-label">输入</span><pre>${esc(item.input)}</pre></div>` : ''}
+          ${item.output ? `<div class="wstep-block"><span class="wstep-block-label">${state === 'denied' ? '拦截原因' : state === 'error' ? '错误输出' : '输出'}</span><pre>${esc(item.output)}</pre></div>` : ''}
+        </details>` : ''}
+    </div>`;
+}
+
+function panelTab(task, pending, activity = [], permissions = null) {
+  const id = esc(task.id);
+  const workspace = (state.settings?.workspaces || []).find((ws) => ws.path === task.cwd);
+  const where = workspace ? workspace.name : task.cwd ? task.cwd.replace(/^\/Users\/[^/]+/, '~') : '默认目录';
+  const level = permissions?.level || 'read';
+  const allowCount = Array.isArray(permissions?.allow) ? permissions.allow.length : 0;
+  const allowHint = allowCount ? `已放开 ${allowCount} 条规则：\n${permissions.allow.join('\n')}` : '点击调整当前任务或工作区的执行权限';
+  return `
+    <section class="dsec">
+      <div class="wpanel-bar">
+        <div class="wpanel-who">
+          <span class="glyph xs">${esc(workerGlyph(task.worker))}</span>
+          <b>${esc(workerLabel(task.worker))}</b>
+          <span class="wpanel-where" title="${esc(task.cwd || '')}">${icon('folder', 'sm')}${esc(where)}</span>
+          ${task.status === 'running' ? `<span class="wpanel-live"><span class="wstep-dot" data-state="running"></span>执行中 ${elapsedHtml(task)}</span>` : ''}
+        </div>
+        <div class="wpanel-ctrl">
+          <button type="button" class="btn xs" data-action="perm-menu" data-id="${id}" title="${esc(allowHint)}" aria-haspopup="menu">
+            权限：${esc(PERM_LABEL[level] || level)}${allowCount ? ` (+${allowCount})` : ''}${icon('down', 'sm')}
+          </button>
+        </div>
+      </div>
+    </section>
+    ${pending ? `<section class="dsec">${approvalBlock(task, pending)}</section>` : ''}
+    <section class="dsec">
+      <div class="wpanel-feed" data-wpanel-feed="${id}">
+        ${activity.length
+          ? activity.map(activityItemHtml).join('')
+          : `<div class="wpanel-empty">
+              <p>${task.status === 'running' ? '已连接 Worker，等待返回第一步操作…' : '暂无过程记录。'}</p>
+              <small>任务运行时，Worker 的工具调用、命令与输出、权限拦截会在这里实时流式呈现。</small>
+            </div>`}
+      </div>
+    </section>
+    ${!pending && ['done', 'failed', 'cancelled'].includes(task.status) ? `<section class="dsec">${replyBox(task, null)}</section>` : ''}`;
 }
 
 function execTab(task, runs) {
@@ -962,7 +1089,7 @@ function logTab(task, events) {
     </section>`;
 }
 
-function renderDetail({ task, events, approval, runs, links }, mode) {
+function renderDetail({ task, events, activity = [], permissions = null, approval, runs, links }, mode) {
   const container = mode === 'drawer' ? $('#drawer') : $('#task-pane');
   if (!container) return;
   const pending = approval && approval.status === 'pending' ? approval : null;
@@ -990,11 +1117,11 @@ function renderDetail({ task, events, approval, runs, links }, mode) {
             ${task.tokens ? `<span>${tokensText(task.tokens)} tokens</span>` : ''}
           </div>
           <nav class="dtabs" role="tablist">
-            ${TABS.map(([key, label]) => `<button type="button" role="tab" class="dtab ${tab === key ? 'is-active' : ''}" aria-selected="${tab === key}" data-action="detail-tab" data-id="${id}" data-tab="${key}">${label}${key === 'log' && rounds ? `<em>${rounds + 1} 轮</em>` : ''}</button>`).join('')}
+            ${TABS.map(([key, label]) => `<button type="button" role="tab" class="dtab ${tab === key ? 'is-active' : ''}" aria-selected="${tab === key}" data-action="detail-tab" data-id="${id}" data-tab="${key}">${label}${key === 'panel' && (activity.length || task.status === 'running') ? `<em data-panel-count="${id}">${activity.length || '实时'}</em>` : ''}${key === 'log' && rounds ? `<em>${rounds + 1} 轮</em>` : ''}</button>`).join('')}
           </nav>
         </header>
         <div class="dbody">
-          ${tab === 'exec' ? execTab(task, runs) : tab === 'log' ? logTab(task, events) : overviewTab(task, pending, links)}
+          ${tab === 'panel' ? panelTab(task, pending, activity, permissions) : tab === 'exec' ? execTab(task, runs) : tab === 'log' ? logTab(task, events) : overviewTab(task, pending, links)}
         </div>
       </article>`;
   });
@@ -1026,6 +1153,47 @@ function outcomeMenu(anchor, task) {
     { heading: '这件事算不算做完了？' },
     ...OUTCOME_OPTIONS.map(([value, label]) => ({ label, checked: (task.outcome || '') === value, onSelect: () => setOutcome(task.id, value) }))
   ], { align: 'start' });
+}
+
+async function applyTaskPermission(taskId, level, scope) {
+  try {
+    const data = await api(`/api/tasks/${taskId}/permissions`, { method: 'PUT', body: { level, scope } });
+    const cached = detailCache.get(taskId);
+    if (cached) {
+      cached.task = data.task;
+      cached.permissions = data.permissions;
+    }
+    toast(scope === 'workspace'
+      ? `工作区权限已改为「${PERM_LABEL[level] || level}」，下次执行或续跑即生效。`
+      : `本任务权限已改为「${PERM_LABEL[level] || level}」，下次执行或续跑即生效。`, 3400);
+    refreshTaskDetail(taskId);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function permissionMenu(anchor, task, permissions) {
+  const current = permissions?.level || 'read';
+  const ws = (state.settings?.workspaces || []).find((item) => item.id === permissions?.workspaceId || item.path === task.cwd);
+  const items = [
+    { heading: '仅对当前任务生效' },
+    ...PERM_OPTIONS.map(([value, label]) => ({
+      label,
+      checked: current === value && permissions?.source === 'task',
+      onSelect: () => applyTaskPermission(task.id, value, 'task')
+    }))
+  ];
+  if (ws) {
+    items.push('divider', { heading: `对整个工作区「${ws.name}」生效` });
+    for (const [value, label] of PERM_OPTIONS) {
+      items.push({
+        label,
+        checked: current === value && permissions?.source === 'workspace',
+        onSelect: () => applyTaskPermission(task.id, value, 'workspace')
+      });
+    }
+  }
+  openMenu(anchor, items, { align: 'end' });
 }
 
 function sourceMenu(anchor, task, linkId) {
@@ -1330,11 +1498,13 @@ document.addEventListener('click', async (event) => {
     const open = box.classList.toggle('is-open');
     el.textContent = open ? '收起' : '展开全部';
   }
-  else if (action === 'task-more' || action === 'outcome-menu' || action === 'source-menu') {
-    const task = detailCache.get(id)?.task || taskById(id);
+  else if (action === 'task-more' || action === 'outcome-menu' || action === 'source-menu' || action === 'perm-menu') {
+    const cached = detailCache.get(id);
+    const task = cached?.task || taskById(id);
     if (!task) return;
     if (action === 'task-more') taskMenu(el, task);
     else if (action === 'outcome-menu') outcomeMenu(el, task);
+    else if (action === 'perm-menu') permissionMenu(el, task, cached?.permissions || null);
     else sourceMenu(el, task, el.dataset.link);
   } else if (action === 'detail-tab') {
     detailTabs.set(id, el.dataset.tab);

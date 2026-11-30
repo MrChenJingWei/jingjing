@@ -1,6 +1,6 @@
 // 内置 Worker：Claude Code。调用本机 claude CLI 的非交互模式，用 stream-json 实时回传进度。
 import crypto from 'node:crypto';
-import { createLineParser, describeEvent } from './stream.js';
+import { createLineParser, describeEvent, describeActivities } from './stream.js';
 
 const USAGE_LIMIT = /hit your .{0,20}limit|usage limit|rate limit|limit (?:reached|exceeded)|resets \d/i;
 
@@ -71,7 +71,13 @@ async function runOnce(bin, task, ctx, { resumeId, prompt }) {
     }
     if (event.type === 'result') final = event;
     const text = describeEvent(event);
-    if (text) ctx.emit(text);
+    const items = describeActivities(event);
+    if (text) {
+      ctx.emit(text, items.length === 1 ? { activity: items[0] } : { activity: false });
+      if (items.length > 1) items.forEach((item) => ctx.activity?.(item));
+    } else if (items.length) {
+      items.forEach((item) => ctx.activity?.(item));
+    }
   });
   // 权限已经在启动参数里（permissionArgs）；运行中没人能点「允许」，被拦下的操作会走拍板流程。
   const result = await ctx.exec(bin, args, { cwd: ctx.workspace, onOutput: (chunk) => parser.push(chunk) });

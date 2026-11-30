@@ -119,3 +119,69 @@ export function describeStep(event) {
   if (!toolName) return null;
   return describeTool(toolName, step.tool_info?.parameters || {});
 }
+
+const DENIED_TEXT_RE = /permission|denied|not allowed|no permission/i;
+
+function flattenStrings(value, depth = 0, out = []) {
+  if (!value || depth > 3) return out;
+  if (typeof value === 'string') out.push(value);
+  else if (Array.isArray(value)) for (const item of value) flattenStrings(item, depth + 1, out);
+  else if (typeof value === 'object') for (const item of Object.values(value)) flattenStrings(item, depth + 1, out);
+  return out;
+}
+
+function summarizeInput(input = {}) {
+  const cmd = paramCommand(input);
+  if (cmd) return String(cmd).trim();
+  const file = paramPath(input);
+  if (file) return String(file).trim();
+  if (input.query || input.Query) return String(input.query || input.Query).trim();
+  try {
+    const keys = Object.keys(input || {});
+    if (!keys.length) return '';
+    return JSON.stringify(input).slice(0, 400);
+  } catch {
+    return '';
+  }
+}
+
+/** 把 agy stream-json 事件转成工作面板用的结构化活动项；不值得入面板的（如逐字 delta）返回 null。 */
+export function describeActivity(event) {
+  if (!event || typeof event !== 'object') return null;
+  const kind = eventKind(event);
+  if (kind === 'init') {
+    const info = extractInit(event);
+    const model = info.model || event.model ? `（${info.model || event.model}）` : '';
+    return {
+      key: 'init',
+      kind: 'init',
+      state: 'done',
+      title: `Antigravity 已启动${model}`,
+      input: info.cwd || ''
+    };
+  }
+  if (kind !== 'step_update') return null;
+  const step = extractStep(event);
+  if (step.step_type && step.step_type !== 'tool') return null;
+  const toolName = String(step.tool_name || step.tool_info?.name || '');
+  if (!toolName) return null;
+  const info = step.tool_info || {};
+  const params = info.parameters || {};
+  const rawState = String(step.state || '');
+  const output = flattenStrings([info.error, info.result, info.output]).join('\n').trim();
+  let state = 'running';
+  if (output && DENIED_TEXT_RE.test(output)) state = 'denied';
+  else if (info.error || /fail|error/i.test(rawState)) state = 'error';
+  else if (/done|complete|success|cancel/i.test(rawState)) state = 'done';
+  const durationMs = Number.isFinite(Number(step.duration_seconds)) ? Math.round(Number(step.duration_seconds) * 1000) : undefined;
+  return {
+    key: step.step_index !== undefined && step.step_index !== null ? `step-${step.step_index}` : undefined,
+    kind: state === 'denied' ? 'denial' : 'tool',
+    state,
+    tool: toolName,
+    title: describeTool(toolName, params) || `使用 ${toolName}`,
+    input: summarizeInput(params),
+    output: output || undefined,
+    durationMs
+  };
+}

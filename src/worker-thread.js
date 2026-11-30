@@ -37,6 +37,7 @@ const ctx = {
   ...data.plain,
   signal,
   emit: async (message, meta = {}) => parentPort.postMessage({ type: 'emit', message: String(message), meta }),
+  activity: async (item) => parentPort.postMessage({ type: 'activity', item }),
   log: (message) => parentPort.postMessage({ type: 'log', message: String(message) }),
   checkpoint: (value) => rpc('checkpoint', [value]),
   llm: {

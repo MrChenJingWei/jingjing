@@ -105,13 +105,16 @@ export async function execute(task, ctx) {
   let line = '';
   let streamedBytes = 0;
   let lastProgressAt = 0;
-  const progress = (message) => {
+  const progress = (message, activity = null) => {
     const text = String(message || '').replace(/\s+/g, ' ').trim();
     if (!text) return;
     const now = Date.now();
-    if (now - lastProgressAt < 900) return;
+    if (now - lastProgressAt < 900) {
+      if (activity) ctx.activity?.(activity);
+      return;
+    }
     lastProgressAt = now;
-    ctx.emit(text.slice(0, 200)).catch(() => {});
+    ctx.emit(text.slice(0, 200), activity ? { activity } : {}).catch(() => {});
   };
   const toolDetail = (input = {}) => String(
     input.command || input.path || input.file_path || input.query || input.url || ''
@@ -125,6 +128,8 @@ export async function execute(task, ctx) {
     // 存进任务断点：服务重启后调度器会带着它重新排队，上面就会用 --session-id 继续。
     try { ctx.checkpoint?.({ sessionId: value }); } catch { /* 已经结束的执行不再保存 */ }
   };
+  let toolSeq = 0;
+  let lastToolKey = null;
   const handle = (raw) => {
     let event;
     try { event = JSON.parse(raw); } catch { return; }
@@ -133,12 +138,23 @@ export async function execute(task, ctx) {
     if (event.type === 'session' && event.sessionId) rememberSession(event.sessionId);
     if (event.type === 'tool_call') {
       const detail = toolDetail(event.input);
-      progress(`调用「${event.tool || '工具'}」${detail ? `：${detail}` : '…'}`);
-    } else if (event.type === 'tool_result' && event.status === 'error') {
-      progress('工具报错了，换办法继续…');
+      const key = event.id || event.callId || `dsh-tool-${++toolSeq}`;
+      lastToolKey = key;
+      const title = `调用「${event.tool || '工具'}」${detail ? `：${detail}` : '…'}`;
+      progress(title, { key, kind: 'tool', state: 'running', tool: event.tool || 'tool', title, input: detail });
+    } else if (event.type === 'tool_result') {
+      const key = event.id || event.callId || lastToolKey || `dsh-tool-${++toolSeq}`;
+      const isErr = event.status === 'error' || Boolean(event.error);
+      const out = String(event.output || event.result || event.error || '').trim();
+      const item = { key, kind: 'tool', state: isErr ? 'error' : 'done', output: out || (isErr ? '工具报错' : '已完成') };
+      if (isErr) progress('工具报错了，换办法继续…', item);
+      else ctx.activity?.(item);
     } else if (event.type === 'text') {
-      const lastLine = String(event.text || '').split('\n').map((part) => part.trim()).filter(Boolean).pop();
-      if (lastLine) progress(lastLine.slice(0, 160));
+      const full = String(event.text || '').trim();
+      const lastLine = full.split('\n').map((part) => part.trim()).filter(Boolean).pop();
+      if (lastLine) {
+        progress(lastLine.slice(0, 160), { kind: 'text', state: 'done', title: lastLine.slice(0, 120), output: full });
+      }
     }
   };
 

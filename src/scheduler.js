@@ -5,7 +5,7 @@ import * as memory from './memory.js';
 import * as lifecycle from './lifecycle.js';
 import * as workflows from './workflows.js';
 import { runWorker, availability, isWorker, workerLimits, workerRecovery, workerLabelOf, defaultWorker, reportUrl, workerCatalog, terminateChildren, extraDirsFor } from './workers.js';
-import { effectivePermissions, requestFromDenials, describeRequest, isEmptyRequest, mergeGrant, mergeWorkspacePermission } from './permissions.js';
+import { LEVELS, LEVEL_LABEL, effectivePermissions, workspaceFor, normalizeWorkspacePermission, requestFromDenials, describeRequest, isEmptyRequest, mergeGrant, mergeWorkspacePermission } from './permissions.js';
 import { matchEntities } from './entities.js';
 import { buildMemoryContext, injectionPayload } from './context.js';
 import { namedWorker, handoffWorker } from './worker-routing.js';
@@ -74,6 +74,127 @@ export function taskEvents(taskId, limit = 50) {
     .all(taskId, limit)
     .map((e) => ({ ...e, data: e.data ? JSON.parse(e.data) : null }))
     .reverse();
+}
+
+const ACTIVITY_KINDS = new Set(['init', 'tool', 'text', 'denial', 'error', 'status']);
+const ACTIVITY_STATES = new Set(['running', 'done', 'error', 'denied']);
+const MAX_ACTIVITY_PER_TASK = 200;
+
+function trimText(value, limit) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+/**
+ * 记一条 Worker 工作面板活动；带 seqKey 且同一次 run 里已有相同 key 时原地更新（如工具从 running → done + 输出）。
+ */
+export function recordActivity(taskId, runId, raw = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const kind = ACTIVITY_KINDS.has(raw.kind) ? raw.kind : 'status';
+  const state = ACTIVITY_STATES.has(raw.state) ? raw.state : null;
+  const seqKey = raw.key ? String(raw.key).trim().slice(0, 120) : null;
+  const tool = trimText(raw.tool, 60);
+  const title = trimText(raw.title, 240);
+  const input = trimText(raw.input, 800);
+  const output = trimText(raw.output, 2400);
+  const durationMs = Number.isFinite(Number(raw.durationMs)) && Number(raw.durationMs) >= 0 ? Math.round(Number(raw.durationMs)) : null;
+  if (!title && !input && !output && !tool) return null;
+
+  const stamp = now();
+  let existing = null;
+  if (seqKey && runId) {
+    existing = db.prepare('SELECT * FROM task_activity WHERE task_id = ? AND run_id = ? AND seq_key = ? ORDER BY id DESC LIMIT 1')
+      .get(taskId, runId, seqKey);
+  }
+  if (existing) {
+    const next = {
+      kind: raw.kind ? kind : existing.kind,
+      state: state ?? existing.state,
+      tool: tool ?? existing.tool,
+      title: title ?? existing.title,
+      input: input ?? existing.input,
+      output: output ?? existing.output,
+      duration_ms: durationMs ?? existing.duration_ms,
+      updated_at: stamp
+    };
+    db.prepare(`
+      UPDATE task_activity
+      SET kind = ?, state = ?, tool = ?, title = ?, input = ?, output = ?, duration_ms = ?, updated_at = ?
+      WHERE id = ?
+    `).run(next.kind, next.state, next.tool, next.title, next.input, next.output, next.duration_ms, next.updated_at, existing.id);
+    const item = db.prepare('SELECT * FROM task_activity WHERE id = ?').get(existing.id);
+    bus.emit('task/activity', { taskId, item, update: true });
+    return item;
+  }
+
+  const info = db.prepare(`
+    INSERT INTO task_activity(task_id, run_id, seq_key, kind, state, tool, title, input, output, duration_ms, created_at, updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+  `).run(taskId, runId || null, seqKey, kind, state, tool, title, input, output, durationMs, stamp, stamp);
+  const item = db.prepare('SELECT * FROM task_activity WHERE id = ?').get(info.lastInsertRowid);
+  const count = db.prepare('SELECT COUNT(*) AS n FROM task_activity WHERE task_id = ?').get(taskId)?.n || 0;
+  if (count > MAX_ACTIVITY_PER_TASK + 40) {
+    db.prepare(`
+      DELETE FROM task_activity
+      WHERE task_id = ? AND id NOT IN (
+        SELECT id FROM task_activity WHERE task_id = ? ORDER BY id DESC LIMIT ?
+      )
+    `).run(taskId, taskId, MAX_ACTIVITY_PER_TASK);
+  }
+  bus.emit('task/activity', { taskId, item, update: false });
+  return item;
+}
+
+export function taskActivity(taskId, limit = MAX_ACTIVITY_PER_TASK) {
+  return db.prepare('SELECT * FROM task_activity WHERE task_id = ? ORDER BY id DESC LIMIT ?')
+    .all(taskId, limit)
+    .reverse();
+}
+
+export function taskPermissions(taskId) {
+  const task = getTask(taskId);
+  if (!task) return null;
+  return effectivePermissions(task, getSettings());
+}
+
+/**
+ * 在任务工作面板里直接调整权限级别（只读 / 可改文件 / 改文件和跑命令）。
+ * scope='workspace' 改整个工作区（以后这个工作区的任务都生效）；scope='task' 只改当前任务。
+ */
+export function setTaskPermission(taskId, { level, scope = 'task' } = {}) {
+  const task = getTask(taskId);
+  if (!task) throw Object.assign(new Error('任务不存在'), { statusCode: 404 });
+  if (!LEVELS.includes(level)) throw Object.assign(new Error('不支持的权限级别'), { statusCode: 400 });
+  const settings = getSettings();
+  const ws = workspaceFor(task.cwd, settings);
+  const toWorkspace = scope === 'workspace' && Boolean(ws);
+
+  if (toWorkspace) {
+    const workspaces = (settings.workspaces || []).map((item) => (item.id === ws.id
+      ? { ...item, permission: normalizeWorkspacePermission({ ...(item.permission || {}), level }) }
+      : item));
+    saveSettings({ workspaces });
+    bus.emit('settings/updated', { settings: maskSettings(getSettings()) });
+  }
+
+  const options = parseOptions(task.options);
+  const nextPerm = { ...(options.permissions || {}) };
+  if (toWorkspace) delete nextPerm.level;
+  else nextPerm.level = level;
+  const nextOptions = { ...options, permissions: nextPerm };
+  db.prepare('UPDATE tasks SET options = ?, updated_at = ? WHERE id = ?')
+    .run(JSON.stringify(nextOptions), now(), taskId);
+
+  const label = LEVEL_LABEL[level] || level;
+  recordActivity(taskId, null, {
+    kind: 'status',
+    state: 'done',
+    title: toWorkspace ? `已将工作区「${ws.name}」权限调整为：${label}` : `已将本任务权限调整为：${label}`
+  });
+  const updated = getTask(taskId);
+  emitTask(updated);
+  return { task: updated, permissions: effectivePermissions(updated, getSettings()) };
 }
 
 export const taskRuns = lifecycle.listRuns;
@@ -397,6 +518,12 @@ function askPermission(task, result, request, settings) {
     });
     event(task.id, 'task/waiting_approval', { approvalId, question, options, kind: 'permission' });
   });
+  recordActivity(task.id, null, {
+    kind: 'denial',
+    state: 'denied',
+    title: '操作被权限拦下，等待你放开',
+    output: blocked.join('\n')
+  });
   const approval = getApproval(approvalId);
   bus.emit('approval/created', { approval, task: getTask(task.id) });
   emitTask(getTask(task.id));
@@ -423,13 +550,27 @@ async function execute(task) {
     db.prepare('UPDATE tasks SET resume_payload = ? WHERE id = ?').run(JSON.stringify(rest), task.id);
   }
 
+  const onActivity = (item) => {
+    if (controller.signal.aborted || !item || typeof item !== 'object') return;
+    lifecycle.heartbeat([run.id]);
+    recordActivity(task.id, run.id, item);
+  };
   let lastProgress = '';
   const onProgress = (message, meta = {}) => {
-    if (controller.signal.aborted || lastProgress === message) return;
-    lastProgress = message;
-    db.prepare('UPDATE tasks SET progress = ?, updated_at = ? WHERE id = ?').run(message, now(), task.id);
+    if (controller.signal.aborted) return;
+    const text = String(message ?? '').trim();
+    const activity = meta && typeof meta.activity === 'object' ? meta.activity : null;
     lifecycle.heartbeat([run.id]);
-    bus.emit('task/progress', { taskId: task.id, message, meta });
+    if (activity) {
+      recordActivity(task.id, run.id, activity);
+    }
+    if (!text || lastProgress === text) return;
+    lastProgress = text;
+    if (!activity && meta?.activity !== false) {
+      recordActivity(task.id, run.id, { kind: 'status', title: text });
+    }
+    db.prepare('UPDATE tasks SET progress = ?, updated_at = ? WHERE id = ?').run(text, now(), task.id);
+    bus.emit('task/progress', { taskId: task.id, message: text, meta });
   };
   const checkpoint = (data) => {
     // 已经取消 / 超时的执行不再写断点：不理会 signal 的 Worker 迟到的断点会污染重试后的新一轮。
@@ -492,6 +633,7 @@ async function execute(task) {
       memories: memoryBundle.items,
       tasks: listTasks({ limit: 10 }),
       onProgress,
+      onActivity,
       checkpoint,
       run: { id: run.id, token: run.token, reportUrl: reportUrl(run.id) }
     }));
@@ -883,6 +1025,12 @@ export function approve(approvalId, choice, { by = 'user', answer = '' } = {}) {
         scope: toWorkspace ? 'workspace' : 'task'
       });
     });
+    recordActivity(task.id, null, {
+      kind: 'status',
+      state: 'done',
+      title: `${toWorkspace ? '工作区已放开权限' : '已临时放开权限'}，继续执行`,
+      output: blocked.join('\n')
+    });
     return done(getTask(task.id));
   }
 
@@ -1247,6 +1395,7 @@ export function deleteTask(taskId) {
   transaction(() => {
     db.prepare('DELETE FROM approvals WHERE task_id = ?').run(taskId);
     db.prepare('DELETE FROM task_events WHERE task_id = ?').run(taskId);
+    db.prepare('DELETE FROM task_activity WHERE task_id = ?').run(taskId);
     db.prepare('DELETE FROM task_runs WHERE task_id = ?').run(taskId);
     // 绑定跟着任务走；source_items 是去重账本，留着，免得同一条外部单子又建一张卡。
     sourceLinks.deleteForTask(taskId);

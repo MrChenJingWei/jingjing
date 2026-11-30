@@ -845,6 +845,62 @@ html[data-theme="dark"] .switch::after { background: #eae6dc; }
 .run-list { display: flex; flex-direction: column; gap: 4px; }
 .run-item { display: flex; justify-content: space-between; gap: 10px; font-size: 13.5px; color: var(--ink-2); padding: 6px 10px; border-radius: var(--r-sm); background: var(--surface); border: 1px solid var(--line); }
 .run-item small { color: var(--faint); }
+
+/* Worker 工作面板（实时工具流 + 快捷权限） */
+.wpanel-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: var(--r);
+  background: var(--surface); border: 1px solid var(--line);
+}
+.wpanel-who { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-size: 13.5px; }
+.wpanel-who b { font-weight: 600; color: var(--ink); }
+.wpanel-where { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12.5px; }
+.wpanel-live { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--run, var(--accent)); }
+.wpanel-ctrl { display: flex; align-items: center; gap: 6px; flex: none; }
+.glyph.xs { width: 22px; height: 22px; font-size: 12px; }
+.spinner.xs { width: 12px; height: 12px; border-width: 1.8px; flex: none; }
+
+.wpanel-feed { display: flex; flex-direction: column; gap: 8px; }
+.wpanel-empty {
+  padding: 28px 16px; text-align: center; border-radius: var(--r);
+  background: var(--surface); border: 1px dashed var(--line); color: var(--muted);
+}
+.wpanel-empty p { margin: 0; font-size: 14px; color: var(--ink-2); }
+.wpanel-empty small { display: block; margin-top: 6px; font-size: 12.5px; color: var(--faint); }
+
+.wstep {
+  padding: 9px 12px; border-radius: var(--r);
+  background: var(--surface); border: 1px solid var(--line);
+  font-size: 13.5px;
+}
+.wstep.is-state-denied { border-color: color-mix(in srgb, var(--warm) 45%, var(--line)); background: color-mix(in srgb, var(--warm) 6%, var(--surface)); }
+.wstep.is-state-error { border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); background: color-mix(in srgb, var(--danger) 5%, var(--surface)); }
+.wstep.is-text { background: var(--surface-2); }
+.wstep-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.wstep-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--faint); }
+.wstep-dot[data-state="running"] { background: var(--run, var(--accent)); }
+.wstep-dot[data-state="done"] { background: var(--ok); }
+.wstep-dot[data-state="denied"] { background: var(--warm); }
+.wstep-dot[data-state="error"] { background: var(--danger); }
+.wstep-tag {
+  flex: none; padding: 1px 6px; border-radius: 5px; font-size: 11.5px; font-family: var(--mono);
+  background: var(--surface-3); color: var(--muted);
+}
+.wstep-tag.is-warn { background: color-mix(in srgb, var(--warm) 18%, transparent); color: var(--warm); font-family: inherit; font-weight: 600; }
+.wstep-title { flex: 1; min-width: 0; color: var(--ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wstep-meta { flex: none; font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.wstep-text { margin-top: 6px; font-size: 13px; line-height: 1.6; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.wstep-detail { margin-top: 6px; }
+.wstep-detail summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
+.wstep-detail summary:hover { color: var(--ink); }
+.wstep-block { margin-top: 6px; }
+.wstep-block-label { display: block; font-size: 11.5px; color: var(--faint); margin-bottom: 3px; }
+.wstep-block pre {
+  margin: 0; padding: 8px 10px; border-radius: var(--r-sm);
+  background: var(--surface-2); border: 1px solid var(--line);
+  font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--ink-2);
+  white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto;
+}
 .timeline { list-style: none; margin: 0; padding: 0; }
 .timeline li { position: relative; padding: 0 0 12px 18px; font-size: 13.5px; color: var(--ink-2); }
 .timeline li::before { content: ""; position: absolute; left: 2px; top: 7px; width: 6px; height: 6px; border-radius: 50%; background: var(--line-strong); }

@@ -71,6 +71,25 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, id);
 
+  -- Worker 工作面板的结构化过程流（工具调用、参数/输出、文字片段、权限拦截），不污染 task_events 生命周期记录。
+  CREATE TABLE IF NOT EXISTS task_activity (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL,
+    run_id      TEXT,
+    seq_key     TEXT,
+    kind        TEXT NOT NULL,
+    state       TEXT,
+    tool        TEXT,
+    title       TEXT,
+    input       TEXT,
+    output      TEXT,
+    duration_ms INTEGER,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_task_activity_task ON task_activity(task_id, id);
+  CREATE INDEX IF NOT EXISTS idx_task_activity_key ON task_activity(task_id, run_id, seq_key);
+
   CREATE TABLE IF NOT EXISTS approvals (
     id          TEXT PRIMARY KEY,
     task_id     TEXT NOT NULL,

@@ -470,12 +470,14 @@ function hostContext(descriptor, task, ctx) {
   const settings = getSettings();
   const signal = ctx.signal;
   const emit = async (message, meta = {}) => ctx.onProgress?.(String(message), meta);
+  const activity = async (item) => ctx.onActivity?.(item);
   const run = ctx.run ? { id: ctx.run.id, token: ctx.run.token, reportUrl: ctx.run.reportUrl } : null;
   // 宿主启动的子进程自动拿到回传地址和令牌，外部 Agent 可以直接 POST 进度回来。
   const runEnv = run ? { JINGJING_RUN_ID: run.id, JINGJING_RUN_TOKEN: run.token, JINGJING_REPORT_URL: run.reportUrl } : {};
   return {
     signal,
     emit,
+    activity,
     run,
     checkpoint: async (data) => (ctx.checkpoint ? ctx.checkpoint(data) : { ...data }),
     recovery: ctx.recovery || null,
@@ -525,7 +527,7 @@ function hostContext(descriptor, task, ctx) {
 /** 在独立线程里运行插件的 execute；主线程只转发进度、断点和模型调用。 */
 function runInThread(descriptor, task, host) {
   const entry = pathToFileURL(path.join(descriptor.dir, descriptor.manifest.entry)).href;
-  const { signal, emit, log, checkpoint, llm, exec: _exec, which: _which, sleep: _sleep, parseApproval: _parse, estimateTokens: _tokens, ...plain } = host;
+  const { signal, emit, activity, log, checkpoint, llm, exec: _exec, which: _which, sleep: _sleep, parseApproval: _parse, estimateTokens: _tokens, ...plain } = host;
   const runEnv = host.run ? { JINGJING_RUN_ID: host.run.id, JINGJING_RUN_TOKEN: host.run.token, JINGJING_REPORT_URL: host.run.reportUrl } : {};
   return new Promise((resolve) => {
     let settled = false;
@@ -555,6 +557,7 @@ function runInThread(descriptor, task, host) {
 
     thread.on('message', async (msg) => {
       if (msg?.type === 'emit') return emit(msg.message, msg.meta || {});
+      if (msg?.type === 'activity') return activity(msg.item);
       if (msg?.type === 'log') return log(msg.message);
       if (msg?.type === 'rpc') {
         try {

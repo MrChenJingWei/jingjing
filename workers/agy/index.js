@@ -2,7 +2,7 @@
 // agy 是 Google Antigravity 的命令行 Agent：--output-format stream-json 给逐行事件，
 // --conversation <id> 接着上次的会话；第一次用要先在终端里跑一次 agy 完成登录，
 // 无头模式不读桌面 App 的登录状态。
-import { createLineParser, describeStep, eventKind, extractStep, extractResult, extractConversationId } from './stream.js';
+import { createLineParser, describeStep, describeActivity, eventKind, extractStep, extractResult, extractConversationId } from './stream.js';
 
 // 被权限拦下的那一步：换成宿主认识的工具名和参数，宿主才能算出「要放开什么」。
 const TOOL_TO_PERMISSION = {
@@ -215,7 +215,9 @@ async function runOnce(bin, args, ctx, remember) {
     const cid = extractConversationId(event);
     if (cid) remember(cid);
     const text = describeStep(event);
-    if (text) ctx.emit?.(text);
+    const activity = describeActivity(event);
+    if (text) ctx.emit?.(text, activity ? { activity } : {});
+    else if (activity) ctx.activity?.(activity);
   });
   const result = await ctx.exec(bin, args, { cwd: ctx.workspace, onOutput: (chunk) => parser.push(chunk) });
   parser.flush();

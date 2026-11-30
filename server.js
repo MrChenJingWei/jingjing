@@ -519,12 +519,16 @@ async function handleRequest(req, res) {
       }
     }
 
-    const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(approve|cancel|retry|learn|reply|continue|hold|release))?$/);
+    const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(approve|cancel|retry|learn|reply|continue|hold|release|permissions))?$/);
     if (taskMatch) {
       const [, id, action] = taskMatch;
       if (req.method === 'PATCH' && !action) {
         const body = await readBody(req);
         return json(res, 200, { task: scheduler.updateTask(id, body) });
+      }
+      if (req.method === 'PUT' && action === 'permissions') {
+        const body = await readBody(req);
+        return json(res, 200, scheduler.setTaskPermission(id, body));
       }
       if (req.method === 'DELETE' && !action) {
         return json(res, 200, scheduler.deleteTask(id));
@@ -536,7 +540,15 @@ async function handleRequest(req, res) {
         const task = scheduler.getTask(id);
         if (!task) return fail(res, 404, '任务不存在');
         const approval = task.approval_id ? scheduler.getApproval(task.approval_id) : null;
-        return json(res, 200, { task, events: scheduler.taskEvents(id), approval, runs: scheduler.taskRuns(id), links: scheduler.taskLinks(id) });
+        return json(res, 200, {
+          task,
+          events: scheduler.taskEvents(id),
+          activity: scheduler.taskActivity(id),
+          permissions: scheduler.taskPermissions(id),
+          approval,
+          runs: scheduler.taskRuns(id),
+          links: scheduler.taskLinks(id)
+        });
       }
       if (req.method === 'POST' && action === 'approve') {
         const body = await readBody(req);
