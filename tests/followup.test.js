@@ -12,6 +12,7 @@ process.env.JINGJING_DATA_DIR = dataDir;
 const { validateManifest } = await import('../src/plugin-spec.js');
 const workers = await import('../src/workers.js');
 const scheduler = await import('../src/scheduler.js');
+const router = await import('../src/router.js');
 const { APPROVAL_GUIDE } = await import('../src/worker-runtime.js');
 const { execute: claudeExecute } = await import('../workers/claude/index.js');
 
@@ -174,4 +175,53 @@ test('Claude Code：会话还在时只发这次的话并 --resume；都带上拍
   const fresh = fakeClaudeCtx({ followup: { round: 2, text: '补上测试' } });
   await claudeExecute({ prompt: '原指令 + 前几轮' }, fresh.ctx);
   assert.equal(fresh.calls[0][1], '原指令 + 前几轮\n\nGUIDE');
+});
+
+/** 带别名的假 Worker：用来验证「接着做」里点名换人。 */
+function namedPluginWorker(id, aliases) {
+  const calls = [];
+  const manifest = validateManifest({ id, kind: 'worker', name: id, entry: 'index.js', worker: { abilities: ['text'], aliases } });
+  workers.registerWorkerPlugin({
+    manifest,
+    module: { execute: (task, ctx) => new Promise((resolve) => calls.push({ task, ctx, release: resolve })) },
+    dir: path.join(dataDir, 'plugins', id),
+    isolate: false
+  });
+  return calls;
+}
+
+test('接着做 / 另起一张时点名别的 Worker：按点名改派，旧会话不续用', async () => {
+  const origin = gatedWorker('fu-origin');
+  const alt = namedPluginWorker('fu-alt', ['altagent']);
+
+  // 同一张卡：点名就换人，会话从头来，前几轮的话照样带上。
+  const same = scheduler.createTask({ title: '旧 Worker 失败', prompt: '用旧 Worker 试一下', worker: 'fu-origin' });
+  await waitFor(() => origin.length === 1, '同一张卡第一轮');
+  origin[0].release({ status: 'failed', summary: '认证失败', sessionId: 'sess-old' });
+  await waitFor(() => status(same.id) === 'failed', '同一张卡失败');
+
+  const switched = router.continueTask(same.id, '改用 altagent 查一下为什么不能用', { mode: 'same' });
+  assert.equal(switched.worker, 'fu-alt');
+  await waitFor(() => alt.length === 1, '改派后开始');
+  assert.equal(alt[0].ctx.sessionId, null, '不能拿上一个 Worker 的会话去续');
+  assert.deepEqual(alt[0].ctx.followup, { round: 2, text: '改用 altagent 查一下为什么不能用' });
+  assert.match(alt[0].task.prompt, /用旧 Worker 试一下[\s\S]*认证失败[\s\S]*改用 altagent/);
+  const edited = scheduler.taskEvents(same.id).find((e) => e.type === 'task/edited');
+  assert.deepEqual(edited.data.from, { worker: 'fu-origin' });
+  assert.deepEqual(edited.data.to, { worker: 'fu-alt' });
+  alt[0].release({ status: 'done', summary: '查到了' });
+  await waitFor(() => status(same.id) === 'done', '改派后完成');
+
+  // 另起一张：同样按点名派，上一张不动。
+  const parent = scheduler.createTask({ title: '旧 Worker 又失败', prompt: '再试一次', worker: 'fu-origin' });
+  await waitFor(() => origin.length === 2, '另起一张前一轮');
+  origin[1].release({ status: 'failed', summary: '还是认证失败' });
+  await waitFor(() => status(parent.id) === 'failed', '另起一张前失败');
+
+  const child = router.continueTask(parent.id, '改用 altagent 再查一遍', { mode: 'new' });
+  assert.equal(child.worker, 'fu-alt');
+  assert.equal(scheduler.getTask(parent.id).worker, 'fu-origin', '上一张不跟着换');
+  assert.equal(child.parent_id, parent.id);
+  await waitFor(() => alt.length === 2, '后续卡开始');
+  assert.equal(alt[1].ctx.sessionId, null, '后续卡是新会话');
 });

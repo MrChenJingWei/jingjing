@@ -71,21 +71,31 @@ export function postAssistant(text, { kind = 'text', taskId = null, sessionId = 
 /**
  * 主人在任务卡上「接着做」/「另起一张」：在主对话里记下这句话，并把卡片带到对话底部。
  * mode：same = 同一张卡接着做；new = 另起一张后续卡。
+ * 这句话里点名了别的 Worker（「改用 deepseek 查」）就按点名换人——不能因为上一张卡是谁做的，
+ * 追问就还交给谁；deepseek 是主人对话里的口语别名（→ DeepSeek Harness / dsh）。
  */
 export function continueTask(taskId, text, { mode = 'same', worker = null } = {}) {
   const parent = scheduler.getTask(taskId);
   if (!parent) throw Object.assign(new Error('任务不存在'), { statusCode: 404 });
+  const named = namedWorker(String(text || ''), workerCatalog(), { aliases: true });
+  const target = worker || named?.id || null;
+  const next = target && target !== parent.worker ? target : null;
   const task = mode === 'new'
-    ? scheduler.spawnFollowup(taskId, text, { worker: worker || null })
-    : scheduler.continueTask(taskId, text);
+    ? scheduler.spawnFollowup(taskId, text, { worker: next })
+    : scheduler.continueTask(taskId, text, { worker: next });
   ensureSession(MAIN_SESSION);
   const ask = String(text).trim();
   addMessage({ sessionId: MAIN_SESSION, role: 'user', text: ask });
   const label = workerCatalog().find((w) => w.id === task.worker)?.label || task.worker;
   const round = task.resume_payload?.followup?.round;
+  const switched = task.worker !== parent.worker;
   const reply = mode === 'new'
-    ? `好，接着「${parent.title}」另起一张「${task.title}」，交给「${label}」。两张卡互相连着，随时能跳回去看。`
-    : `好，「${task.title}」接着做${round ? `（第 ${round} 轮）` : ''}，还是「${label}」${task.resume_payload?.session_id ? '，接着上次的会话' : ''}。`;
+    ? switched
+      ? `好，接着「${parent.title}」另起一张「${task.title}」，这次改用「${label}」。两张卡互相连着，随时能跳回去看。`
+      : `好，接着「${parent.title}」另起一张「${task.title}」，交给「${label}」。两张卡互相连着，随时能跳回去看。`
+    : switched
+      ? `好，「${task.title}」接着做${round ? `（第 ${round} 轮）` : ''}，这次改用「${label}」；上一张的会话不续了，前几轮说过的话会带给它。`
+      : `好，「${task.title}」接着做${round ? `（第 ${round} 轮）` : ''}，还是「${label}」${task.resume_payload?.session_id ? '，接着上次的会话' : ''}。`;
   addMessage({ sessionId: MAIN_SESSION, role: 'assistant', kind: 'task', taskId: task.id, text: reply });
   return task;
 }

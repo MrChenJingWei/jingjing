@@ -1126,8 +1126,12 @@ export function withFollowup(task) {
   return { ...task, prompt: parts.join('\n\n') };
 }
 
-/** 在同一张卡上接着做：保留 Worker 的会话，把这次的话作为新一轮交给它。 */
-export function continueTask(taskId, text, { by = 'user' } = {}) {
+/**
+ * 在同一张卡上接着做：保留 Worker 的会话，把这次的话作为新一轮交给它。
+ * worker：主人在这轮里点了别的 Worker（「改用 deepseek 查」）时改派给它；
+ * 会话和断点属于原来的 Worker，换人后从头开始，前几轮说过的话留在 transcript 里。
+ */
+export function continueTask(taskId, text, { by = 'user', worker = null } = {}) {
   const task = getTask(taskId);
   if (!task) throw Object.assign(new Error('任务不存在'), { statusCode: 404 });
   if (!TERMINAL.includes(task.status)) {
@@ -1136,6 +1140,9 @@ export function continueTask(taskId, text, { by = 'user' } = {}) {
     throw Object.assign(new Error(why), { statusCode: 409 });
   }
   const ask = followupText(text);
+  const from = task.worker;
+  const next = worker && worker !== from ? worker : null;
+  if (next && !isWorker(next)) throw Object.assign(new Error('换的这个 Worker 不在本机'), { statusCode: 400 });
   const payload = task.resume_payload || {};
   const prev = payload.followup || null;
   const round = (prev?.round || 1) + 1;
@@ -1144,6 +1151,11 @@ export function continueTask(taskId, text, { by = 'user' } = {}) {
     { round: round - 1, ask: prev?.text || null, status: task.status, result: clip(task.result || task.error, TURN_CHARS) }
   ].slice(-TRANSCRIPT_KEEP);
   const { approval: _a, checkpoint: _c, recovered: _r, permission_note: _p, ...rest } = payload;
+  if (next) {
+    // 会话和断点属于原来的 Worker，换人后不能拿去续。
+    delete rest.session_id;
+    delete rest.checkpoint;
+  }
   transaction(() => {
     if (task.approval_id) {
       db.prepare("UPDATE approvals SET status = 'expired', resolved_at = ? WHERE id = ? AND status = 'pending'")
@@ -1151,17 +1163,19 @@ export function continueTask(taskId, text, { by = 'user' } = {}) {
     }
     setStatus(taskId, {
       status: 'queued',
+      ...(next ? { worker: next } : {}),
       attempts: 0,
       hops: 0,
       recoveries: 0,
       approval_id: null,
       error: null,
       outcome: null,
-      progress: '收到，接着做…',
+      progress: next ? `按你说的改用「${workerLabelOf(next)}」，准备接着做…` : '收到，接着做…',
       started_at: null,
       finished_at: null,
       resume_payload: JSON.stringify({ ...rest, followup: { round, text: ask, transcript, at: now() } })
     });
+    if (next) event(taskId, 'task/edited', { fields: ['worker'], from: { worker: from }, to: { worker: next } });
     event(taskId, 'task/followup', { text: ask, round, by, from: task.status });
   });
   emitTask(getTask(taskId));
