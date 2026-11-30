@@ -964,10 +964,10 @@ export function retryTask(taskId) {
     });
     event(taskId, 'task/retried', { by: 'user' });
   });
-  const updated = getTask(taskId);
-  emitTask(updated);
+  emitTask(getTask(taskId));
   pump();
-  return updated;
+  bus.emit('stats/updated', stats());
+  return getTask(taskId);
 }
 
 /* ----------------------------- 只跟踪 ----------------------------- */
@@ -1033,17 +1033,17 @@ export function releaseTask(taskId, { by = 'user' } = {}) {
       hops: 0,
       recoveries: 0,
       error: null,
+      outcome: null,
       progress: '开始执行，排队中…',
       started_at: null,
       finished_at: null
     });
     event(taskId, 'task/released', { by });
   });
-  const updated = getTask(taskId);
-  emitTask(updated);
+  emitTask(getTask(taskId));
   pump();
   bus.emit('stats/updated', stats());
-  return updated;
+  return getTask(taskId);
 }
 
 /* ----------------------------- 接着做 / 另起一张 ----------------------------- */
@@ -1122,10 +1122,10 @@ export function continueTask(taskId, text, { by = 'user' } = {}) {
     });
     event(taskId, 'task/followup', { text: ask, round, by, from: task.status });
   });
-  const updated = getTask(taskId);
-  emitTask(updated);
+  emitTask(getTask(taskId));
   pump();
-  return updated;
+  bus.emit('stats/updated', stats());
+  return getTask(taskId);
 }
 
 /** 另起一张接着做的卡：带上上一张的指令和结果，默认同一个 Worker、同一个工作目录。 */

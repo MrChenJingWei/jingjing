@@ -448,10 +448,17 @@ export function workflowById(id) {
 }
 
 export function upsertTask(task) {
-  if (!task) return;
+  if (!task) return false;
   const index = state.tasks.findIndex((t) => t.id === task.id);
-  if (index >= 0) state.tasks[index] = task;
-  else state.tasks.unshift(task);
+  if (index >= 0) {
+    const prev = state.tasks[index];
+    // 忽略更旧的快照：比如 SSE 已经推了 running/done，接口响应稍晚才回来。
+    if (prev?.updated_at && task.updated_at && task.updated_at < prev.updated_at) return false;
+    state.tasks[index] = task;
+  } else {
+    state.tasks.unshift(task);
+  }
+  return true;
 }
 
 export function defaultWorkspaceName() {

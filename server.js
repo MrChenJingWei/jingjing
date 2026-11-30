@@ -530,7 +530,7 @@ async function handleRequest(req, res) {
         return json(res, 200, scheduler.deleteTask(id));
       }
       if (req.method === 'POST' && action === 'retry') {
-        return json(res, 200, { task: scheduler.retryTask(id) });
+        return json(res, 200, { task: scheduler.retryTask(id), stats: scheduler.stats() });
       }
       if (req.method === 'GET' && !action) {
         const task = scheduler.getTask(id);

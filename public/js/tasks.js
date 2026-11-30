@@ -769,6 +769,10 @@ async function loadDetail(id, mode) {
   try {
     const data = await api(`/api/tasks/${id}`);
     detailCache.set(id, data);
+    const prev = taskById(id);
+    if (data.task && (!prev || prev.status !== data.task.status || prev.outcome !== data.task.outcome || prev.updated_at !== data.task.updated_at)) {
+      if (upsertTask(data.task)) changed('tasks');
+    }
     if (mode === 'pane' && state.selectedTaskId !== id) return;
     if (mode === 'drawer' && state.drawerTaskId !== id) return;
     renderDetail(data, mode);
@@ -1120,9 +1124,10 @@ async function retryTask(taskId) {
   try {
     const data = await api(`/api/tasks/${taskId}/retry`, { method: 'POST' });
     if (data.task) upsertTask(data.task);
-    changed('tasks');
+    if (data.stats) state.stats = { ...state.stats, ...data.stats };
+    changed('tasks', 'stats');
     refreshTaskDetail(taskId);
-    toast('任务已重新排队。');
+    toast(data.task?.status === 'running' ? '已开始重新执行。' : '任务已重新排队。');
   } catch (err) {
     toast(err.message);
   }
@@ -1133,7 +1138,7 @@ async function holdTask(taskId) {
     const data = await api(`/api/tasks/${taskId}/hold`, { method: 'POST' });
     if (data.task) upsertTask(data.task);
     if (data.stats) state.stats = { ...state.stats, ...data.stats };
-    changed('tasks');
+    changed('tasks', 'stats');
     refreshTaskDetail(taskId);
     toast('已转为只跟踪：不会执行，来源状态照常同步。');
   } catch (err) {
@@ -1146,12 +1151,17 @@ async function releaseTask(taskId) {
     const data = await api(`/api/tasks/${taskId}/release`, { method: 'POST' });
     if (data.task) upsertTask(data.task);
     if (data.stats) state.stats = { ...state.stats, ...data.stats };
-    changed('tasks');
+    changed('tasks', 'stats');
     refreshTaskDetail(taskId);
     const paused = Boolean(state.stats?.paused ?? state.settings?.queuePaused);
-    toast(paused ? '已加入队列；调度暂停中，恢复调度后才会执行。' : '已交给调度器，排队执行。');
+    toast(
+      data.task?.status === 'running'
+        ? '已开始执行。'
+        : paused ? '已加入队列；调度暂停中，恢复调度后才会执行。' : '已交给调度器，排队执行。'
+    );
   } catch (err) {
-    toast(err.message);
+    toast(`${err.message}，正在同步最新状态…`, 4000);
+    import('./sync.js').then((m) => m.resync()).catch(() => {});
   }
 }
 
@@ -1309,9 +1319,9 @@ document.addEventListener('click', async (event) => {
     requestAnimationFrame(() => $(`#messages [data-followup-input="${CSS.escape(id)}"]`)?.focus());
   }
   else if (action === 'reply-source') openReplyDialog(id);
-  else if (action === 'cancel-task') { el.disabled = true; await cancelTask(id); }
-  else if (action === 'retry-task') { el.disabled = true; await retryTask(id); }
-  else if (action === 'release-task') { el.disabled = true; await releaseTask(id); }
+  else if (action === 'cancel-task') { el.disabled = true; try { await cancelTask(id); } finally { if (el.isConnected) el.disabled = false; } }
+  else if (action === 'retry-task') { el.disabled = true; try { await retryTask(id); } finally { if (el.isConnected) el.disabled = false; } }
+  else if (action === 'release-task') { el.disabled = true; try { await releaseTask(id); } finally { if (el.isConnected) el.disabled = false; } }
   else if (action === 'edit-task') editTask(id);
   else if (action === 'delete-task') deleteTask(id);
   else if (action === 'edit-exec') editExec(id);

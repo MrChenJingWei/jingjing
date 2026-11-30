@@ -248,3 +248,65 @@ test('结论：Worker 用 [[OUTCOME]] 标记给出结论，记下并从结果里
   await waitFor(() => status(task.id) === 'done', '第二轮完成');
   assert.equal(scheduler.getTask(task.id).outcome, null);
 });
+
+test('只跟踪任务开始执行：返回 pump 后的实时状态、移出只跟踪计数并清空旧结论', async () => {
+  const { saveSettings } = await import('../src/db.js');
+  const { bus } = await import('../src/events.js');
+  const calls = gatedWorker('gate-held-sync');
+  const task = scheduler.createTask({ title: '有结论再只跟踪', prompt: 'x', worker: 'gate-held-sync' });
+  await waitFor(() => calls.length === 1, '首次执行');
+  calls[0].release({ status: 'done', summary: '方案待定', outcome: 'proposed' });
+  await waitFor(() => status(task.id) === 'done', '首次完成');
+  assert.equal(scheduler.getTask(task.id).outcome, 'proposed');
+
+  scheduler.holdTask(task.id);
+  const heldBefore = scheduler.stats().counts.held || 0;
+  assert.equal(status(task.id), 'held');
+
+  const statsEvents = [];
+  const off = bus.on(({ type, payload }) => {
+    if (type === 'stats/updated') statsEvents.push(payload);
+  });
+  try {
+    const released = scheduler.releaseTask(task.id);
+    assert.equal(released.status, 'running', 'releaseTask 应返回 pump 后的最新状态而非旧的 queued');
+    assert.equal(released.outcome, null, '重新执行时应清空上一轮的结论');
+    assert.equal(scheduler.stats().counts.held || 0, heldBefore - 1, '只跟踪计数应同步减一');
+    assert.ok(statsEvents.length >= 1, '应推送 stats/updated');
+    assert.equal(statsEvents.at(-1).counts.held || 0, heldBefore - 1);
+
+    await waitFor(() => calls.length === 2, '第二次执行');
+    calls[1].release({ status: 'done', summary: '重新做完了' });
+    await waitFor(() => status(task.id) === 'done', '第二次完成');
+
+    // 调度暂停时：仍应移出只跟踪并停在 queued
+    scheduler.holdTask(task.id);
+    const heldPausedBefore = scheduler.stats().counts.held || 0;
+    saveSettings({ queuePaused: true });
+    try {
+      const queued = scheduler.releaseTask(task.id);
+      assert.equal(queued.status, 'queued');
+      assert.equal(scheduler.stats().counts.held || 0, heldPausedBefore - 1);
+    } finally {
+      saveSettings({ queuePaused: false });
+    }
+    scheduler.kick();
+    await waitFor(() => calls.length === 3, '恢复调度后执行');
+    calls[2].release({ status: 'done', summary: '完成' });
+    await waitFor(() => status(task.id) === 'done', '第三次完成');
+
+    // retryTask 对只跟踪任务同样移出只跟踪、更新 stats 并返回 pump 后的状态
+    scheduler.holdTask(task.id);
+    const heldRetryBefore = scheduler.stats().counts.held || 0;
+    statsEvents.length = 0;
+    const retried = scheduler.retryTask(task.id);
+    assert.equal(retried.status, 'running');
+    assert.equal(scheduler.stats().counts.held || 0, heldRetryBefore - 1);
+    assert.ok(statsEvents.length >= 1);
+    await waitFor(() => calls.length === 4, 'retry 后执行');
+    calls[3].release({ status: 'done', summary: '重试完成' });
+    await waitFor(() => status(task.id) === 'done', '重试完成');
+  } finally {
+    off();
+  }
+});
