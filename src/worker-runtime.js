@@ -262,6 +262,9 @@ export const OUTCOME_GUIDE = [
 ].join('\n');
 
 const OUTCOME_LINE = /^[ \t]*\[\[OUTCOME\]\][ \t]*([a-z_]+)[ \t]*$/gm;
+// 结果里还有「待联调 / 待确认 / 待验证…」这种没收口的段落时，即使 Agent 自报 completed 也不算做完。
+// 只看 Markdown 小标题或独立成段的那一行；写「无 / 不 / 已」的不算开放项。
+const OPEN_ITEM_SECTION = /(?:^|\n)[ \t]*(?:\*\*)?待(?:联调|确认|验证|复测|补充|后端)(?:\*\*)?[ \t]*[：:][ \t]*(?!无|不|已)/;
 
 /** 认出输出里的 [[OUTCOME]] 标记：返回 { outcome, text（去掉标记行） }；没有或不认识的结论返回 null。 */
 export function extractOutcome(text) {
@@ -278,8 +281,12 @@ export function withOutcome(result) {
   if (!result || result.status !== 'done') return result;
   const parsed = extractOutcome(result.summary);
   const declared = TASK_OUTCOMES.includes(result.outcome) ? result.outcome : parsed?.outcome || null;
+  const text = parsed ? parsed.text : String(result.summary || '');
+  // Agent 常把「代码写完、但还要联调 / 等接口确认」说成 completed；这种不算这一轮收口，
+  // 不替主人确认完成，结论留空让任务页显示「本轮结束（未确认完成）」。
+  const settled = declared === 'completed' && OPEN_ITEM_SECTION.test(text) ? null : declared;
   const { outcome: _drop, ...rest } = result;
-  return { ...rest, ...(parsed ? { summary: parsed.text } : {}), ...(declared ? { outcome: declared } : {}) };
+  return { ...rest, ...(parsed ? { summary: parsed.text } : {}), ...(settled ? { outcome: settled } : {}) };
 }
 
 /**

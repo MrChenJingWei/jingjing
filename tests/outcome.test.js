@@ -19,6 +19,25 @@ test('withOutcome：结果对象里的 outcome 优先；非法值丢掉；非 do
   assert.equal(withOutcome(failed), failed);
 });
 
+test('completed 但结果里还有待联调 / 待确认的开放段：不记已完成，退回本轮结束', () => {
+  const open = withOutcome({
+    status: 'done',
+    summary: '实现完了。\n\n**待联调**：Apifox 里没有接口，等后端确认路径字段。\n\n[[OUTCOME]] completed'
+  });
+  assert.equal(open.outcome, undefined, '开放项没收回，不替主人确认完成');
+  assert.doesNotMatch(open.summary, /\[\[OUTCOME\]\]/);
+  assert.match(open.summary, /待联调/, '开放项要留在结果里给主人看');
+
+  // 明确写了「无 / 不 / 已」的段落不算开放项。
+  for (const line of ['**待联调**：无。', '**待确认**：不需要。', '**待验证**：已全部验证通过。']) {
+    assert.equal(withOutcome({ status: 'done', summary: `${line}\n[[OUTCOME]] completed` }).outcome, 'completed', line);
+  }
+  // 只在正文里顺口提一句、不是独立段落时不动结论。
+  assert.equal(withOutcome({ status: 'done', summary: '已全部完成，正文里顺带说明以后不用再处理待联调事项。\n[[OUTCOME]] completed' }).outcome, 'completed');
+  // 别的结论不受影响。
+  assert.equal(withOutcome({ status: 'done', summary: '**待联调**：接口未确认。\n[[OUTCOME]] partial' }).outcome, 'partial');
+});
+
 test('收尾在等回话：主动提出下一步、留了要定的事都算，不只看问号', () => {
   const plan = [
     '## 结论',
