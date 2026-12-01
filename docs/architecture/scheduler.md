@@ -164,8 +164,8 @@
 
 | 操作 | 接口 | 做什么 |
 | --- | --- | --- |
-| 接着做 | `POST /api/tasks/:id/continue`（`mode: same`） | `continueTask()`：只允许终态。上一轮的要求和结果追加进 `resume_payload.followup.transcript`（保留 4 轮，每轮 3000 字），清零 `attempts / hops / recoveries`，作废未决审批，回到 `queued`，写 `task/followup`。能续会话的 Worker 只发新的那句 |
-| 另起一张 | 同上，`mode: new` | `spawnFollowup()`：新任务带上一张的指令和结果，`parent_id` + `link_kind=followup`，继承外部对象绑定 |
+| 接着做 | `POST /api/tasks/:id/continue`（`mode: same`） | `continueTask()`：只允许终态。上一轮的要求和结果追加进 `resume_payload.followup.transcript`（保留 4 轮，每轮 3000 字），清零 `attempts / hops / recoveries`，作废未决审批，回到 `queued` 并把优先级置 1（插到队首），写 `task/followup`。能续会话的 Worker 只发新的那句 |
+| 另起一张 | 同上，`mode: new` | `spawnFollowup()`：新任务带上一张的指令和结果，`parent_id` + `link_kind=followup`，继承外部对象绑定，优先级固定为 1（续接的卡最先跑） |
 | 重试 | `POST /api/tasks/:id/retry` | 清空 `attempts / hops`，作废旧审批，重新排队 |
 | 取消 | `POST /api/tasks/:id/cancel` | 排队中的直接 `cancelled`；在跑的 abort |
 | 编辑 / 删除 | `PATCH` / `DELETE /api/tasks/:id` | 只允许非运行态；删除发 `task/deleted` |

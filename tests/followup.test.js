@@ -53,6 +53,7 @@ test('同一张卡接着做：保留会话，Worker 拿到前几轮和这次的�
   await waitFor(() => status(task.id) === 'done', '第一轮完成');
 
   scheduler.continueTask(task.id, '补上测试');
+  assert.equal(scheduler.getTask(task.id).priority, 1, '续接的任务排最高优先级');
   await waitFor(() => calls.length === 2, '第二轮开始');
   const second = calls[1];
   assert.deepEqual(second.ctx.followup, { round: 2, text: '补上测试' });
@@ -124,6 +125,7 @@ test('另起一张：后续卡带上上一张的指令和结果，两张卡互�
   const child = scheduler.spawnFollowup(parent.id, '按方案实现第一步');
   assert.equal(child.parent_id, parent.id);
   assert.equal(child.link_kind, 'followup');
+  assert.equal(child.priority, 1, '续接的后续卡排最高优先级');
   assert.equal(child.worker, 'fu-new');
   assert.equal(child.cwd, '/tmp');
   assert.equal(child.title, '按方案实现第一步');

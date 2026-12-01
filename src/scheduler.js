@@ -1311,6 +1311,8 @@ export function continueTask(taskId, text, { by = 'user', worker = null } = {}) 
     }
     setStatus(taskId, {
       status: 'queued',
+      // 续接是主人正在等的活，直接排到队首。
+      priority: 1,
       ...(next ? { worker: next } : {}),
       attempts: 0,
       hops: 0,
@@ -1354,7 +1356,8 @@ export function spawnFollowup(parentId, text, { worker = null, cwd = null, title
     cwd: cwd ?? parent.cwd,
     origin: parent.origin,
     sessionId: parent.session_id,
-    priority: parent.priority || 2,
+    // 后续卡也是续接，排到队首，不用等原来的优先级。
+    priority: 1,
     replyTo: parent.reply_to || null,
     parentId: parent.id,
     linkKind: 'followup',
