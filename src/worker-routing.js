@@ -172,6 +172,14 @@ function bestCandidate(workers, predicate) {
   return workers.filter(predicate).sort(byPreference)[0] || null;
 }
 
+/**
+ * 一组候选里现在最空闲的那个（流程写了多个 Worker 时用）。
+ * 一样空时仍按设置页顺序 / 开销 / 来源挑，保证结果稳定；没有候选时返回 null。
+ */
+export function mostIdle(workers = []) {
+  return workers.filter(Boolean).slice().sort(byPreference)[0] || null;
+}
+
 const can = (worker, ability) => Array.isArray(worker?.abilities) && worker.abilities.includes(ability);
 
 /** 给模型看的一行 Worker 说明：描述 + 用户补充的本机能力（比如接了哪些 MCP）+ 能力标签 + 现在忙不忙。 */

@@ -134,6 +134,15 @@ export function isOwnedFile(file) {
   return path.resolve(file).startsWith(root);
 }
 
+/**
+ * 流程头部 worker 可以写一个 id，也可以写多个（逗号 / 顿号 / 空白分隔）；
+ * 多个时是候选集合，派活时在其中挑当前最空闲的。没写返回空数组。
+ */
+export function workerIds(workflow) {
+  const raw = typeof workflow === 'string' ? workflow : workflow?.worker;
+  return [...new Set(String(raw || '').split(/[,，、\s]+/).map((id) => id.trim()).filter(Boolean))];
+}
+
 /** 解析一份流程文档。file 只用于生成 id 和兜底名称。 */
 export function parseWorkflow(raw, { file = '', mtimeMs = 0 } = {}) {
   const text = String(raw || '');

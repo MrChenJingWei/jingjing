@@ -96,7 +96,7 @@
    | 优先级 | 来源 |
    | --- | --- |
    | 1 | 自动化强制的 Worker |
-   | 2 | 流程指定的 Worker（要可用） |
+   | 2 | 流程指定的 Worker（要可用；写了多个时挑当前最空闲的） |
    | 3 | 分配规则（`matchWorkerRule({ source: 'plugin:<id>', eventType })`） |
    | 4 | 兜底 Worker（设置里指定，默认最便宜的文本 Worker） |
 

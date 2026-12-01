@@ -4,7 +4,7 @@ import { bus } from './events.js';
 import * as plugins from './plugins.js';
 import { matchWorkerRule } from './worker-rules.js';
 import { defaultWorker, workerCatalog } from './workers.js';
-import { namedWorker, needSignal, toolSignal, cheapestWith } from './worker-routing.js';
+import { namedWorker, needSignal, toolSignal, cheapestWith, mostIdle } from './worker-routing.js';
 import * as workflows from './workflows.js';
 import { postAssistant } from './router.js';
 import { chat as llmChat } from './llm.js';
@@ -499,7 +499,6 @@ async function processFresh(id, plugin, fresh, verb, override = null) {
   const autoChat = canReply && (plugin.row?.auto_chat === null || plugin.row?.auto_chat === undefined
     ? Boolean(plugin.row?.auto_reply)
     : Boolean(plugin.row?.auto_chat));
-  const catalog = workerCatalog();
   // 自动化指定了工作流程 / Worker 时，不再让模型判断要不要动手：这条规则就是主人配的处理器。
   const forced = override && (override.workflow || override.worker) ? override : null;
   const decisions = forced
@@ -559,8 +558,15 @@ async function processFresh(id, plugin, fresh, verb, override = null) {
       || (decision.workflow ? workflows.getWorkflow(decision.workflow) : null)
       || (decision.title ? workflows.matchWorkflow(decision.title, { refs: flowRefs })?.workflow : null)
       || null;
+    // 每建一张卡都重新看一眼负载：同一批扫描会连续建卡，前一张排上队后，下一张就该落到更空的 Worker。
+    const load = scheduler.workerLoad();
+    const catalog = workerCatalog({ load });
     const forcedWorker = forced?.worker ? catalog.find((w) => w.id === forced.worker && w.available) : null;
-    const flowWorker = forcedWorker || (flow?.worker ? catalog.find((w) => w.id === flow.worker && w.available) : null);
+    // 流程的 worker 字段可以写多个 id（如 agy,claude,codex,dsh,workbuddy）：在可用的候选里挑最空闲的。
+    const flowCandidates = workflows.workerIds(flow)
+      .map((workerId) => catalog.find((w) => w.id === workerId && w.available))
+      .filter(Boolean);
+    const flowWorker = forcedWorker || mostIdle(flowCandidates);
     // 工作区：工作流程指定的 > 条目自己带的（来源里按项目配的，比如 TAPD 每个项目落到各自的代码目录）> 来源的 > 默认。
     const itemWorkspace = workspaceById(item.workspace);
     const taskWorkspace = workflows.resolveWorkspace(flow) || itemWorkspace || workspace;
@@ -616,6 +622,8 @@ async function processFresh(id, plugin, fresh, verb, override = null) {
       eventType: item.eventType,
       workspaceId: (itemWorkspace || workspace).id
     });
+    // 兜底仍是「最便宜的文本 Worker」（外部来源的默认处理器），不按负载换人：
+    // 换到编码 Worker 会让「外部消息要求写代码时先问主人」的护栏失效。
     const fallback = defaultWorker();
     const routing = forced || flowWorker || matchedRule
       ? null

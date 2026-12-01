@@ -33,6 +33,14 @@ async function waitFor(fn, label, ms = 4000) {
   throw new Error(`等待超时：${label}`);
 }
 
+test('流程可以写多个 Worker：逗号 / 顿号 / 空格分隔，解析成候选 id', () => {
+  assert.deepEqual(wf.workerIds({ worker: 'agy, claude、dsh  workbuddy' }), ['agy', 'claude', 'dsh', 'workbuddy']);
+  assert.deepEqual(wf.workerIds({ worker: 'dsh' }), ['dsh']);
+  assert.deepEqual(wf.workerIds({}), []);
+  assert.deepEqual(wf.workerIds('a,b'), ['a', 'b']);
+  assert.deepEqual(wf.workerIds({ worker: 'a,a' }), ['a'], '重复的 id 只留一个');
+});
+
 test('解析：头部字段可选，没有头部时用一级标题或文件名当名称', () => {
   const full = wf.parseWorkflow('---\nname: 写周报\nwhen: 周报, weekly\nworker: file\nworkspace: 默认工作区\n---\n\n1. 汇总\n2. 保存', { file: '/x/a.md' });
   assert.equal(full.name, '写周报');

@@ -12,7 +12,7 @@ process.env.JINGJING_DATA_DIR = dataDir;
 const { validateManifest } = await import('../src/plugin-spec.js');
 const workers = await import('../src/workers.js');
 const scheduler = await import('../src/scheduler.js');
-const { pickWorker, describeWorker } = await import('../src/worker-routing.js');
+const { pickWorker, describeWorker, mostIdle } = await import('../src/worker-routing.js');
 
 test.after(() => removeTemp(dataDir));
 
@@ -114,6 +114,18 @@ test('全闲且没有顺序信息时按「最久没接活」兜底轮转', () =>
   assert.equal(pickWorker({ text: '修复登录页的 bug', workers: [agyUsed, claudeUsed] }).worker, 'claude', '更久没接活的先上');
   assert.equal(pickWorker({ text: '修复登录页的 bug', workers: [agyUsed, claudeUsed, dshNever] }).worker, 'dsh', '从没接活的先试一次');
   assert.equal(pickWorker({ text: '修复登录页的 bug', workers: [agyUsed, claudeUsed] }).note, '', '轮转不需要解释');
+});
+
+test('流程写了多个 Worker：在候选里挑最空闲的，而不是固定压第一个', () => {
+  const busyA = coder('code-a', 'A', { order: 0, load: { running: 1, queued: 0, concurrency: 1 } });
+  const idleB = coder('code-b', 'B', { order: 1, load: { running: 0, queued: 0, concurrency: 1 } });
+  assert.equal(mostIdle([busyA, idleB]).id, 'code-b');
+  assert.equal(mostIdle([idleB, busyA]).id, 'code-b', '候选顺序不影响结果');
+
+  const idleA = { ...busyA, load: { running: 0, queued: 0, concurrency: 1 } };
+  assert.equal(mostIdle([idleB, idleA]).id, 'code-a', '都空闲时按设置页顺序，结果稳定');
+  assert.equal(mostIdle([]), null);
+  assert.equal(mostIdle([null, undefined]), null);
 });
 
 test('模型提名了忙的那个、同开销的兄弟闲着：派活时改交给空闲的', () => {

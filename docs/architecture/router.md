@@ -76,7 +76,7 @@
 只适用于主人自己的消息（Web、配对的 Telegram、拍板里自己写的决定）。外部来源的规则见 [发现核心 · 建任务](discovery.md#建任务)。
 
 1. **明确点名**：文本命中某个 Worker 的 `aliases`（大小写、全半角、标点都不影响，按词边界匹配），或老插件的 `keywords` 正则。点名但不可用、或不具备所需硬能力时改派，并在回复里说明。
-2. **工作流程指定的 Worker**：流程的 `worker` 字段优先于规则。
+2. **工作流程指定的 Worker**：流程的 `worker` 字段优先于规则；写多个 id 时，在可用的候选里挑当前最空闲的。
 3. **分配规则**：命中的规则指定谁就是谁。
 4. **模型选择**：模型给的 `worker` 必须同时满足：Worker 可用、具备所需硬能力、`evidence` 原文能在消息里找到（防幻觉）。任一条不满足就丢弃，继续往下。
 5. **具体能力**：文本点到能力（`tapd-cli`、`git`…）时，声明了该能力的 Worker 优先；没人显式声明时，具 `shell` 能力（能执行本机命令）的 Worker 作为候选。
@@ -223,6 +223,7 @@
 `workflows.js` 管理流程文件，Router 和发现核心都会用：
 
 - 每个流程是一个 Markdown 文件，头部写 `name / when / notWhen / worker / workspace / category / status / auto / answers`，正文是步骤；
+- `worker` 可以写一个 id，也可以写多个（逗号 / 顿号 / 空格分隔）：多个时是候选集合，每次派活在其中挑当前最空闲的；都不可用时才回落到兜底 Worker；
 - 来源：用户写的放在 `<data>/workflows/` 或设置里指定的文件夹；静静学的放在 `<data>/workflows/learned/`；
 - `when` 默认按逗号 / 顿号 / 竖线拆成字面关键词匹配，`whenRegex: true` 才当正则；
 - 命中后：流程的 Worker / 工作区优先，`promptSection()` 把步骤附进指令；

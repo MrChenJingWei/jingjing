@@ -323,6 +323,36 @@ test('外部消息里的「deepseek」不会被当成 Worker 别名', async () =
   }
 });
 
+test('流程写了多个 Worker：同一批来源条目按当前空闲度分开派，不都压在第一个上', async () => {
+  const calls = [];
+  const gated = (id) => workers.registerWorkerPlugin({
+    manifest: validateManifest({ id, kind: 'worker', name: id, entry: 'index.js', worker: { abilities: ['code'], cost: 4, concurrency: 1 } }),
+    module: { execute: (task) => new Promise((resolve) => { calls.push({ id, task, release: resolve }); }) },
+    dir: path.join(dataDir, id),
+    isolate: false
+  });
+  gated('code-a');
+  gated('code-b');
+  const flow = workflows.createWorkflow({ name: '多工派活', when: '多工派活', worker: 'code-a, code-b', steps: '1. 按流程处理' });
+  try {
+    const result = await discovery.ingestItems('feed-test', [
+      { externalId: 'multi-1', title: '多工派活一', content: '请处理多工派活：第一条' },
+      { externalId: 'multi-2', title: '多工派活二', content: '请处理多工派活：第二条' }
+    ]);
+    const tasks = result.details.filter((d) => d.status === 'task').map((d) => scheduler.getTask(d.taskId));
+    assert.equal(tasks.length, 2);
+    assert.equal(tasks[0].workflow_id, flow.id);
+    assert.deepEqual(tasks.map((t) => t.worker), ['code-a', 'code-b'], '第一张给空闲的第一个，第二张给更空的另一个');
+  } finally {
+    for (const call of calls) call.release({ status: 'done', summary: 'ok' });
+    workflows.deleteWorkflow(flow.id);
+  }
+  const deadline = Date.now() + 3000;
+  while (scheduler.stats().running > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+});
+
 test('来源任务的提示词：带工作区目录和本地记忆，不假设拿得到群历史', async () => {
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jj-ws-'));
   fs.mkdirSync(path.join(wsDir, 'lanma-vue'));

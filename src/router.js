@@ -7,7 +7,7 @@ import { SANDBOX_DIR } from './config.js';
 import * as memory from './memory.js';
 import * as scheduler from './scheduler.js';
 import { workerCatalog, isWorker, defaultWorker } from './workers.js';
-import { pickWorker, describeWorker, namedWorker, detectNeed } from './worker-routing.js';
+import { pickWorker, describeWorker, namedWorker, detectNeed, mostIdle } from './worker-routing.js';
 import { matchWorkerRule } from './worker-rules.js';
 import { capabilityCatalog, matchCapabilities, normalizeCapabilityIds } from './capabilities.js';
 import { evidenceMatches, matchTerm } from './routing-signals.js';
@@ -451,7 +451,11 @@ export async function handleMessage(text, { sessionId = MAIN_SESSION, source = '
     const named = namedWorker(clean, catalog, { aliases: true });
     const namedAny = namedWorker(clean, catalog, { aliases: true, includeUnavailable: true });
     const namedUsable = named && (!need || (named.abilities || []).includes(need)) ? named : null;
-    const flowWorker = workflow?.worker ? catalog.find((w) => w.id === workflow.worker) : null;
+    // 流程的 worker 字段可以写多个 id：在可用的候选里挑当前最空闲的。
+    const flowCandidates = workflows.workerIds(workflow)
+      .map((id) => catalog.find((w) => w.id === id && w.available))
+      .filter(Boolean);
+    const flowWorker = mostIdle(flowCandidates);
     const matchedRule = workflow?.worker
       ? null
       : matchWorkerRule({ text: clean, source, eventType: 'chat.message', workspaceId: workspace.id });
@@ -464,7 +468,7 @@ export async function handleMessage(text, { sessionId = MAIN_SESSION, source = '
     } else if (namedAny && !named) {
       note = `（你点名了「${namedAny.label || namedAny.id}」，但它${namedAny.available === false ? '现在不可用' : '不具备这件事需要的能力'}，已改派）`;
     }
-    if (!worker && flowWorker?.available) {
+    if (!worker && flowWorker) {
       worker = flowWorker.id;
     } else if (!worker && matchedRule) {
       worker = matchedRule.worker;
@@ -695,8 +699,14 @@ async function runRule(rule, { manual = false } = {}) {
       }
     } else {
       const flow = action.workflow ? workflows.getWorkflow(action.workflow) : null;
-      const flowWorker = flow?.worker && isWorker(flow.worker) ? flow.worker : null;
-      const worker = action.worker && isWorker(action.worker) ? action.worker : flowWorker || defaultWorker(scheduler.workerLoad());
+      const load = scheduler.workerLoad();
+      const catalog = workerCatalog({ load });
+      // 流程可以写多个 Worker，按当前空闲度挑一个；自动化里显式指定的 Worker 仍然优先。
+      const flowCandidates = workflows.workerIds(flow)
+        .map((id) => catalog.find((w) => w.id === id && w.available))
+        .filter(Boolean);
+      const flowWorker = mostIdle(flowCandidates)?.id || null;
+      const worker = action.worker && isWorker(action.worker) ? action.worker : flowWorker || defaultWorker(load);
       if (!worker) throw new Error('本机没有可用的 Worker');
       const cwd = ruleWorkspace(action.cwd, settings);
       const title = action.title || rule.name;
