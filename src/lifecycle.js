@@ -51,14 +51,15 @@ function rowRun(row) {
 }
 
 /** 开始一次执行：写运行记录，返回 run id 和本次的回传令牌（明文只在内存里）。 */
-export function startRun(task) {
+export function startRun(task, { promptNote = null } = {}) {
   const id = uid('r_');
   const token = crypto.randomBytes(24).toString('base64url');
   const stamp = now();
+  const note = promptNote ? String(promptNote).trim().slice(0, 4000) : null;
   db.prepare(`
-    INSERT INTO task_runs(id, task_id, attempt, worker, status, token_hash, started_at, heartbeat_at)
-    VALUES(?, ?, ?, ?, 'running', ?, ?, ?)
-  `).run(id, task.id, (task.attempts || 0) + 1, task.worker, hash(token), stamp, stamp);
+    INSERT INTO task_runs(id, task_id, attempt, worker, status, token_hash, prompt_note, started_at, heartbeat_at)
+    VALUES(?, ?, ?, ?, 'running', ?, ?, ?, ?)
+  `).run(id, task.id, (task.attempts || 0) + 1, task.worker, hash(token), note, stamp, stamp);
   db.prepare('UPDATE tasks SET run_id = ? WHERE id = ?').run(id, task.id);
   return { id, token };
 }
@@ -71,13 +72,17 @@ export function listRuns(taskId) {
   return db.prepare('SELECT * FROM task_runs WHERE task_id = ? ORDER BY started_at ASC').all(taskId).map(rowRun);
 }
 
-/** 结束一次执行。只改还在 running 的记录，保证结束原因只写一次。 */
-export function finishRun(id, status, error = null) {
+const MAX_RUN_RESULT = 200 * 1024;
+
+/** 结束一次执行。只改还在 running 的记录，保证结束原因只写一次，同时保留本轮完整结果。 */
+export function finishRun(id, status, error = null, { result = null, outcome = null } = {}) {
   if (!id || !RUN_STATUSES.includes(status)) return;
+  const savedResult = result != null && String(result).length ? String(result).slice(0, MAX_RUN_RESULT) : null;
+  const savedOutcome = outcome ? String(outcome) : null;
   db.prepare(`
-    UPDATE task_runs SET status = ?, finished_at = ?, error = ?, token_hash = NULL
+    UPDATE task_runs SET status = ?, finished_at = ?, error = ?, result = COALESCE(?, result), outcome = COALESCE(?, outcome), token_hash = NULL
     WHERE id = ? AND status = 'running'
-  `).run(status, now(), error ? String(error).slice(0, 1000) : null, id);
+  `).run(status, now(), error ? String(error).slice(0, 1000) : null, savedResult, savedOutcome, id);
 }
 
 export function heartbeat(ids) {

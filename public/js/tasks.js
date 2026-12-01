@@ -9,7 +9,8 @@ import { icon, openDialog, ask, openPopover, openMenu, closePopover, catMark } f
 import { switchView, renderActivity } from './shell.js';
 import * as classify from './classify.js';
 import {
-  DIMENSIONS, SECTIONS, SOURCE_STATUS_LABEL, dimension, sectionOf, groupKeyOf, endsWithQuestion, awaitingReply, OUTCOMES_NEEDING_YOU
+  DIMENSIONS, SECTIONS, SOURCE_STATUS_LABEL, PRIORITY_LEVELS, priorityMeta,
+  dimension, sectionOf, groupKeyOf, endsWithQuestion, awaitingReply, OUTCOMES_NEEDING_YOU
 } from './task-views.js';
 
 /* ------------------------------ 小部件 -------------------------------- */
@@ -22,17 +23,22 @@ export const OUTCOME_LABEL = {
   blocked: '等你决定'
 };
 const OUTCOME_OPTIONS = [
-  ['', '本轮结束（未确认完成）'],
-  ['completed', '已完成'],
+  ['', '本轮已结束'],
+  ['completed', '已完成（归档）'],
   ['proposed', '待确认方案'],
   ['delivered', '已回复'],
   ['partial', '部分完成'],
   ['blocked', '等你决定']
 ];
 
+const isQueuePaused = () => Boolean(state.stats?.paused ?? state.settings?.queuePaused);
+
 /** done 只表示这轮跑完了；到底算不算完成，看 outcome。 */
 export function statusPill(status, outcome = null) {
-  const label = status === 'done' ? (OUTCOME_LABEL[outcome] || '本轮结束') : (STATUS_LABEL[status] || status);
+  if (outcome === 'completed') {
+    return '<span class="pill" data-s="done" data-o="completed">已完成</span>';
+  }
+  const label = status === 'done' ? (OUTCOME_LABEL[outcome] || '本轮已结束') : (STATUS_LABEL[status] || status);
   const attr = outcome ? ` data-o="${esc(outcome)}"` : '';
   return `<span class="pill" data-s="${esc(status)}"${attr}>${esc(label)}</span>`;
 }
@@ -79,6 +85,9 @@ const drafts = new Map();
 const openedFollowups = new Set();
 // 详情里展开过「往来记录」的任务：重绘时保持展开。
 const openedRounds = new Set();
+// 详情里当前选中查看的轮次（taskId -> 1-based 轮次 | 'all'）；以及上次看到的轮数（用于新轮完成时自动切到最新一轮）。
+const selectedRound = new Map();
+const knownRoundCount = new Map();
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function approvalBlock(task, approval) {
@@ -119,13 +128,19 @@ export function replyBox(task, approval, { compact = false } = {}) {
   const id = esc(task.id);
   if (task.status === 'waiting_approval') return approval ? approvalBlock(task, approval) : '';
   if (task.status === 'queued') {
-    return compact ? '' : '<p class="reply-note">排队中，还没开始。要改指令点上面的「编辑」。</p>';
+    if (compact) return '';
+    return isQueuePaused()
+      ? '<p class="reply-note">调度已暂停，任务正在排队。点上面的「手动开启」可立即执行它，其他排队任务不受影响。</p>'
+      : '<p class="reply-note">排队中，还没开始。要改指令点上面的「编辑」。</p>';
   }
   if (task.status === 'running') {
     return compact ? '' : '<p class="reply-note">正在做，现在不能插话；可以等它做完或停下后在这里接着说。</p>';
   }
   if (task.status === 'held') {
-    return compact ? '' : '<p class="reply-note">只跟踪：调度器不会执行它，来源状态照常同步。要交给 Worker 做，点上面的「开始执行」。</p>';
+    if (compact) return '';
+    return isQueuePaused()
+      ? '<p class="reply-note">只跟踪：调度器不会执行它，来源状态照常同步。点上面的「手动开启」可立即执行，也可把状态切到「已完成」归档。</p>'
+      : '<p class="reply-note">只跟踪：调度器不会执行它，来源状态照常同步。点上面的「开始执行」交给 Worker，也可把状态切到「已完成」归档。</p>';
   }
   if (!FOLLOWUP_PLACEHOLDER[task.status]) return '';
   const key = `f:${task.id}`;
@@ -292,7 +307,7 @@ function mismatchHint(task, link) {
     return `${link.providerLabel} 那边已经${category === 'done' ? '完成' : '关闭'}了，这张卡还在${task.status === 'waiting_approval' ? '等你拍板' : '进行'}。不需要了可以点上面的「停止」。`;
   }
   if (task.status === 'held' && ['done', 'cancelled'].includes(category)) {
-    return `${link.providerLabel} 那边已经${category === 'done' ? '完成' : '关闭'}了。不用再跟踪的话，可以在「更多」里停掉这张卡。`;
+    return `${link.providerLabel} 那边已经${category === 'done' ? '完成' : '关闭'}了。不用再跟踪的话，可以把状态切到「已完成」归档，或在「更多」里停掉。`;
   }
   if (task.status === 'done' && ['open', 'in_progress', 'blocked'].includes(category)) {
     return `这张卡做完了，${link.providerLabel} 那边还是「${link.status.label}」。记得去原单更新状态。`;
@@ -335,8 +350,32 @@ export function parentLink(task, size = 'xs') {
   return `<button type="button" class="link-chip ${size}" data-action="open-task" data-id="${esc(task.parent_id)}" title="打开上一张">${icon('chevronLeft', 'sm')}接着「${esc(parent?.title || '上一张')}」</button>`;
 }
 
-/** 同一张卡接着做过几轮：按时间排出「指令 / 结果 / 你接着说」。 */
-function roundsSection(task, events = []) {
+/** 同一张卡跑过几轮：在「记录」页签里按轮列出指令 / 本轮说明 / 结果摘要，并可一键跳回「概览」看完整 Markdown。 */
+function roundsSection(task, events = [], rounds = []) {
+  if (rounds.length > 1) {
+    const id = esc(task.id);
+    return `
+      <section class="dsec">
+        <details class="rounds" data-rounds="${id}" ${openedRounds.has(task.id) ? 'open' : ''}>
+          <summary><h4>各轮结果 · 共 ${rounds.length} 轮</h4></summary>
+          <ol class="round-list">
+            <li class="is-ask">
+              <span class="round-who">初始指令</span>
+              <div class="round-text">${esc(String(task.prompt || '（空）').slice(0, 800))}</div>
+            </li>
+            ${rounds.map((r) => `
+              <li class="${r.status === 'failed' || r.status === 'timeout' ? 'is-error' : ''}">
+                <span class="round-who">
+                  第 ${r.index} 轮 · ${esc(RUN_STATUS_LABEL[r.status] || r.status)} · ${esc(workerLabel(r.worker))} · ${clock(r.finishedAt || r.startedAt)}
+                  <button type="button" class="link-btn round-jump" data-action="jump-round" data-id="${id}" data-round="${r.index}">查看完整结果 →</button>
+                </span>
+                ${r.note ? `<div class="round-note-inline">${esc(r.note)}</div>` : ''}
+                <div class="round-text">${esc(String(r.result || (r.status === 'running' ? '正在执行中…' : '（无文本结果）')).slice(0, 600))}</div>
+              </li>`).join('')}
+          </ol>
+        </details>
+      </section>`;
+  }
   if (!events.some((e) => e.type === 'task/followup')) return '';
   const items = [{ who: '指令', text: task.prompt, round: 1 }];
   let round = 1;
@@ -349,7 +388,6 @@ function roundsSection(task, events = []) {
       items.push({ who: e.type === 'task/done' ? '结果' : e.type === 'task/failed' ? '出错' : '停下', text, round, error: e.type !== 'task/done' });
     }
   }
-  // 最新一轮的结果就是上面的「结果」，这里不重复整段。
   return `
     <section class="dsec">
       <details class="rounds" data-rounds="${esc(task.id)}" ${openedRounds.has(task.id) ? 'open' : ''}>
@@ -492,25 +530,44 @@ function rowLine(t) {
     parts.push(`<span class="tprog" title="${esc(t.progress || '执行中')}"><i></i></span>`);
   } else if (t.status === 'failed') {
     parts.push(chip('出错', 'danger'));
-  } else if (t.status === 'queued' && Boolean(state.stats?.paused ?? state.settings?.queuePaused)) {
-    parts.push(chip('等调度', 'muted'));
+  } else if (t.status === 'queued' && isQueuePaused()) {
+    parts.push(chip('待手动开启', 'muted'));
+  } else if (t.status === 'cancelled') {
+    parts.push(chip('停下了', 'muted'));
   } else if (t.status === 'done' && t.outcome) {
-    parts.push(chip(OUTCOME_LABEL[t.outcome] || '本轮结束', ['completed', 'delivered'].includes(t.outcome) ? 'ok' : 'warm'));
+    parts.push(chip(OUTCOME_LABEL[t.outcome] || '本轮已结束', ['completed', 'delivered'].includes(t.outcome) ? 'ok' : 'warm'));
+  } else if (t.status === 'done') {
+    parts.push(chip('本轮已结束', 'ok'));
   }
   const html = parts.filter(Boolean).join('');
   return html ? `<span class="trow-line">${html}</span>` : '';
 }
 
-/** 左边是有底色的状态方块，扫一眼颜色就知道是什么情况；标题一行；第二行是标签。 */
-function taskRow(t) {
+function dragGroupOf(by, group, task) {
+  if (!task || task.archived) return '';
+  if (by === 'priority') return 'priority:all';
+  if (task.status === 'running') return '';
+  if (by === 'status') {
+    const sec = sectionOf(task);
+    return `status:${group.key}:${sec.rank?.(task) ?? 0}`;
+  }
+  const sec = sectionOf(task);
+  return `${by}:${group.key}:${sec.id}:${sec.rank?.(task) ?? 0}`;
+}
+
+/** 左边是有底色的状态方块，扫一眼颜色就知道是什么情况；标题一行；第二行是标签。支持拖拽排序。 */
+function taskRow(t, { dragGroup = '' } = {}) {
+  const prio = priorityMeta(t.priority);
+  const draggable = Boolean(dragGroup);
   return `
-    <button type="button" class="trow trow-v2 ${t.id === state.selectedTaskId && isWide() ? 'is-selected' : ''} ${t.status === 'waiting_approval' ? 'is-waiting' : ''}" data-s="${esc(t.status)}" data-select-task="${esc(t.id)}" title="${esc(STATUS_LABEL[t.status] || t.status)}">
+    <div role="button" tabindex="0" class="trow trow-v2 ${draggable ? 'is-sortable' : ''} ${t.id === state.selectedTaskId && isWide() ? 'is-selected' : ''} ${t.status === 'waiting_approval' ? 'is-waiting' : ''}" data-s="${esc(t.status)}" data-select-task="${esc(t.id)}" ${draggable ? `draggable="true" data-drag-group="${esc(dragGroup)}"` : ''} title="${esc(STATUS_LABEL[t.status] || t.status)}">
+      ${draggable ? '<span class="trow-grip" aria-hidden="true" title="拖拽调整顺序与优先级">⋮⋮</span>' : ''}
       <span class="tbadge" data-s="${esc(t.status)}"><span class="sdot" data-s="${esc(t.status)}"></span></span>
       <span class="trow-main">
-        <span class="trow-top">${t.parent_id ? `<i class="trow-chain" title="接着上一张">${icon('link', 'sm')}</i>` : ''}<b>${esc(t.title)}</b><time>${timeAgo(t.updated_at || t.created_at)}</time></span>
+        <span class="trow-top">${t.parent_id ? `<i class="trow-chain" title="接着上一张">${icon('link', 'sm')}</i>` : ''}<b>${esc(t.title)}</b><span class="prio-tag" data-p="${prio.value}" title="优先级：${esc(prio.full)}">${esc(prio.tag)}</span><time>${timeAgo(t.updated_at || t.created_at)}</time></span>
         ${rowLine(t)}
       </span>
-    </button>`;
+    </div>`;
 }
 
 /** 段头右边（按状态分时）：这一段里外部单子各是什么状态，用彩色圆点 + 数字。 */
@@ -546,7 +603,7 @@ function overviewTiles() {
         const n = pool.filter((t) => sectionOf(t) === section).length;
         return `<button type="button" class="tstat ${focus === section.id ? 'is-on' : ''}" data-tone="${section.tone}" data-focus-status="${section.id}" ${n ? '' : 'data-empty'} aria-pressed="${focus === section.id}" title="${focus === section.id ? '再点一次看全部' : `只看${section.label}`}">
           <span class="tstat-top"><span class="sdot" data-s="${section.glyph}"></span><b>${n}</b></span>
-          <span class="tstat-label">${esc(section.label)}</span>
+          <span class="tstat-label">${esc(section.tileLabel || section.label)}</span>
         </button>`;
       }).join('')}
     </div>`;
@@ -572,12 +629,15 @@ function groupHead(by, group, folded) {
 
 function renderGroups(tasks) {
   const by = groupBy();
-  return dimension(by).bucket(tasks).filter((group) => group.list.length).map((group) => {
-    const folded = isFolded(by, group);
+  const buckets = dimension(by).bucket(tasks);
+  const visible = by === 'priority' ? buckets : buckets.filter((group) => group.list.length);
+  return visible.map((group) => {
+    const empty = !group.list.length;
+    const folded = !empty && isFolded(by, group);
     return `
-      <section class="tsec ${folded ? 'is-folded' : ''}" data-section="${esc(group.key)}">
+      <section class="tsec ${folded ? 'is-folded' : ''} ${empty ? 'is-empty' : ''}" data-section="${esc(group.key)}" ${group.priority ? `data-priority="${group.priority}"` : ''}>
         ${groupHead(by, group, folded)}
-        ${folded ? '' : `<div class="tsec-body">${group.list.map((t) => taskRow(t)).join('')}</div>`}
+        ${empty ? '<div class="tsec-drop-hint">拖到这里调整为此优先级</div>' : folded ? '' : `<div class="tsec-body">${group.list.map((t) => taskRow(t, { dragGroup: dragGroupOf(by, group, t) })).join('')}</div>`}
       </section>`;
   }).join('');
 }
@@ -611,19 +671,27 @@ export function renderTaskList() {
   box.innerHTML = tiles + (classify.grouped() ? classify.renderGrouped(tasks, taskRow) : renderGroups(tasks));
 }
 
+let lastPausedState = null;
+
 function renderQueueInfo() {
   const counts = state.stats?.counts || {};
-  const paused = Boolean(state.stats?.paused ?? state.settings?.queuePaused);
+  const paused = isQueuePaused();
   const parts = [
-    paused ? '调度已暂停，排队的任务不会开始' : '调度运行中',
+    paused ? '调度已暂停（可手动开启单个任务）' : '调度运行中',
     ...(counts.running ? [`${counts.running} 个正在做`] : []),
     ...(state.stats?.doneToday ? [`今天做完 ${state.stats.doneToday} 个`] : [])
   ];
   const info = $('#queue-info');
   if (info) info.textContent = parts.join(' · ');
+  const archivedCount = Number(state.stats?.archived) || 0;
+  const archivedBtn = $('#archived-tasks-btn');
+  if (archivedBtn) {
+    archivedBtn.hidden = archivedCount === 0;
+    archivedBtn.innerHTML = `${icon('history', 'sm')}已归档<em>${archivedCount}</em>`;
+  }
   // 状态页的那一行保留完整计数：那里没有分段列表。
   const full = [
-    paused ? '调度已暂停，新任务只排队' : '调度运行中',
+    paused ? '调度已暂停，新任务只排队（可手动开启）' : '调度运行中',
     `排队 ${counts.queued ?? 0}`,
     `执行中 ${counts.running ?? 0}`,
     ...(counts.held ? [`只跟踪 ${counts.held}`] : []),
@@ -638,16 +706,31 @@ function renderQueueInfo() {
   }
   const statusInfo = $('#status-queue-info');
   if (statusInfo) statusInfo.textContent = full.join(' · ');
+  // 调度暂停 / 恢复变化时，刷新任务列表和当前详情的「手动开启」按钮。
+  if (lastPausedState !== null && lastPausedState !== paused) {
+    lastPausedState = paused;
+    if (state.view === 'tasks') renderTaskList();
+    if (state.selectedTaskId && state.view === 'tasks' && isWide()) {
+      const cached = detailCache.get(state.selectedTaskId);
+      if (cached) renderDetail(cached, 'pane');
+    }
+    if (state.drawerTaskId) {
+      const cached = detailCache.get(state.drawerTaskId);
+      if (cached) renderDetail(cached, 'drawer');
+    }
+  } else {
+    lastPausedState = paused;
+  }
 }
 
 export async function toggleQueue() {
-  const paused = Boolean(state.stats?.paused ?? state.settings?.queuePaused);
+  const paused = isQueuePaused();
   try {
     const data = await api('/api/admin/queue', { method: 'POST', body: { paused: !paused } });
     state.stats = { ...state.stats, ...data.stats, paused: data.paused };
     if (state.settings) state.settings.queuePaused = data.paused;
     changed('stats');
-    toast(data.paused ? '调度已暂停，新任务只会排队。' : '调度已恢复。');
+    toast(data.paused ? '调度已暂停，新任务只会排队；需要时可手动开启单个任务。' : '调度已恢复。');
   } catch (err) {
     toast(err.message);
   }
@@ -770,7 +853,7 @@ async function loadDetail(id, mode) {
     const data = await api(`/api/tasks/${id}`);
     detailCache.set(id, data);
     const prev = taskById(id);
-    if (data.task && (!prev || prev.status !== data.task.status || prev.outcome !== data.task.outcome || prev.updated_at !== data.task.updated_at)) {
+    if (data.task && (!prev || prev.status !== data.task.status || prev.outcome !== data.task.outcome || prev.priority !== data.task.priority || prev.sort_order !== data.task.sort_order || prev.updated_at !== data.task.updated_at)) {
       if (upsertTask(data.task)) changed('tasks');
     }
     if (mode === 'pane' && state.selectedTaskId !== id) return;
@@ -853,22 +936,36 @@ function eventDetail(e) {
     return `${e.data?.scope === 'workspace' ? '以后这个工作区' : '这次'}放开：${bits.join('、') || '被拦下的操作'}`;
   }
   if (e.type === 'task/recovered') return { resume: '从断点继续', restart: '重新执行', ask: '等你决定是否重跑' }[e.data.mode] || '';
-  if (e.type === 'task/started') return e.data.attempt > 1 ? `第 ${e.data.attempt} 次执行` : '';
+  if (e.type === 'task/started') {
+    const bits = [e.data.manual ? '手动调度开启' : '', e.data.attempt > 1 ? `第 ${e.data.attempt} 次执行` : ''].filter(Boolean);
+    return bits.join(' · ');
+  }
+  if (e.type === 'task/outcome') {
+    const label = e.data.to ? (OUTCOME_LABEL[e.data.to] || e.data.to) : '本轮已结束';
+    return `${label}${e.data.archived ? '（已归档）' : ''}`;
+  }
   if (e.type === 'task/retry') return `第 ${e.data.attempt} 次尝试：${e.data.error || ''}`;
   if (e.type === 'workflow/proposed') return `候选习惯「${e.data.name || ''}」`;
   if (e.type === 'workflow/skipped') return e.data.reason || '';
   if (e.type === 'task/waiting_approval') return e.data.question || '';
   if (e.type === 'task/failed') return (e.data.error || '').slice(0, 160);
   if (e.type === 'task/proactive') return e.data.rule || '';
-  if (e.type === 'task/edited' && e.data.from?.worker && e.data.to?.worker) {
-    return `${e.data.by === 'approval' ? '按你的决定' : ''}改派：${workerLabel(e.data.from.worker)} → ${workerLabel(e.data.to.worker)}`;
+  if (e.type === 'task/edited') {
+    const parts = [];
+    if (e.data.from?.worker && e.data.to?.worker) {
+      parts.push(`${e.data.by === 'approval' ? '按你的决定' : ''}改派：${workerLabel(e.data.from.worker)} → ${workerLabel(e.data.to.worker)}`);
+    }
+    if (e.data.from?.priority && e.data.to?.priority) {
+      parts.push(`调整优先级：P${e.data.from.priority} → P${e.data.to.priority}`);
+    }
+    if (parts.length) return parts.join(' · ');
   }
   if (e.type === 'task/replied') return `${e.data.by === 'auto' ? '自动' : '你'}发到「${e.data.label || e.data.via}」`;
   if (e.type === 'task/reply_failed') return (e.data.error || '').slice(0, 160);
   return '';
 }
 
-function runsHtml(runs = []) {
+function runsHtml(runs = [], taskId = '') {
   if (!runs.length) return '';
   return `
     <section class="dsec">
@@ -878,7 +975,7 @@ function runsHtml(runs = []) {
           const end = run.finished_at ? new Date(run.finished_at) : new Date();
           const took = durationText(end - new Date(run.started_at));
           const cp = run.checkpoint ? Object.keys(run.checkpoint).join('、') : '';
-          return `<div class="run-item"><span>第 ${index + 1} 次 · ${esc(RUN_STATUS_LABEL[run.status] || run.status)} · ${esc(took)}</span><small>${esc(cp ? `断点：${cp}` : clock(run.started_at))}</small></div>`;
+          return `<div class="run-item"><span>第 ${index + 1} 次 · ${esc(RUN_STATUS_LABEL[run.status] || run.status)} · ${esc(took)}</span><small>${esc(cp ? `断点：${cp}` : clock(run.started_at))}${taskId ? ` <button type="button" class="link-btn round-jump" data-action="jump-round" data-id="${esc(taskId)}" data-round="${index + 1}">看结果</button>` : ''}</small></div>`;
         }).join('')}
       </div>
     </section>`;
@@ -897,17 +994,46 @@ const PERM_OPTIONS = [
   ['full', '改文件和跑命令（Bash 与改文件都放行）']
 ];
 
+function priorityControl(task) {
+  const prio = priorityMeta(task.priority);
+  return `<button type="button" class="pill pill-btn prio-btn" data-p="${prio.value}" data-action="priority-menu" data-id="${esc(task.id)}" aria-haspopup="menu" title="调整优先级（P1 最高，P5 最低；列表内也可直接拖拽排序）">${esc(prio.tag)} ${esc(prio.label)}${icon('down', 'sm')}</button>`;
+}
+
 function statusControl(task) {
-  if (task.status !== 'done') return statusPill(task.status, task.outcome);
-  const label = OUTCOME_LABEL[task.outcome] || '本轮结束';
-  return `<button type="button" class="pill pill-btn" data-s="done" ${task.outcome ? `data-o="${esc(task.outcome)}"` : ''} data-action="outcome-menu" data-id="${esc(task.id)}" aria-haspopup="menu" title="改结论：算不算做完了">${esc(label)}${icon('down', 'sm')}</button>`;
+  const switchable = task.archived || ['done', 'cancelled', 'held', 'failed'].includes(task.status);
+  if (!switchable) return statusPill(task.status, task.outcome);
+  const completed = task.archived || task.outcome === 'completed';
+  const statusAttr = completed ? 'done' : task.status;
+  const outcomeAttr = completed ? 'completed' : (task.status === 'done' && task.outcome ? task.outcome : '');
+  const label = completed
+    ? '已完成'
+    : task.status === 'done'
+      ? (OUTCOME_LABEL[task.outcome] || '本轮已结束')
+      : (STATUS_LABEL[task.status] || task.status);
+  const title = completed ? '已归档：点击可恢复回任务列表' : '切换状态：可标记为已完成并归档';
+  return `<button type="button" class="pill pill-btn" data-s="${esc(statusAttr)}" ${outcomeAttr ? `data-o="${esc(outcomeAttr)}"` : ''} data-action="outcome-menu" data-id="${esc(task.id)}" aria-haspopup="menu" title="${esc(title)}">${esc(label)}${icon('down', 'sm')}</button>`;
 }
 
 function primaryAction(task) {
   const id = esc(task.id);
-  if (task.status === 'held') return `<button type="button" class="btn sm" data-action="release-task" data-id="${id}" title="交回调度器排队执行">${icon('play', 'sm')}开始执行</button>`;
+  const paused = isQueuePaused();
+  if (task.archived) {
+    return `<button type="button" class="btn sm" data-action="unarchive-task" data-id="${id}" title="取消归档，回到任务列表">${icon('refresh', 'sm')}取消归档</button>`;
+  }
+  if (task.status === 'queued' && paused) {
+    return `<button type="button" class="btn sm primary" data-action="start-task" data-id="${id}" title="调度已暂停：手动开启这一个任务，其他排队任务不变">${icon('play', 'sm')}手动开启</button><button type="button" class="btn sm ghost danger" data-action="cancel-task" data-id="${id}">${icon('stop', 'sm')}停止</button>`;
+  }
+  if (task.status === 'held') {
+    return paused
+      ? `<button type="button" class="btn sm primary" data-action="start-task" data-id="${id}" title="调度已暂停：直接手动开启这一个任务">${icon('play', 'sm')}手动开启</button>`
+      : `<button type="button" class="btn sm" data-action="release-task" data-id="${id}" title="交回调度器排队执行">${icon('play', 'sm')}开始执行</button>`;
+  }
   if (ACTIVE_STATUSES.includes(task.status)) return `<button type="button" class="btn sm ghost danger" data-action="cancel-task" data-id="${id}">${icon('stop', 'sm')}停止</button>`;
-  if (['failed', 'cancelled', 'done'].includes(task.status)) return `<button type="button" class="btn sm" data-action="retry-task" data-id="${id}">${icon('retry', 'sm')}${task.status === 'done' ? '重跑' : '重试'}</button>`;
+  if (['failed', 'cancelled', 'done'].includes(task.status)) {
+    return paused
+      ? `<button type="button" class="btn sm" data-action="start-task" data-id="${id}" title="调度已暂停：手动开启并重新执行这一个任务">${icon('play', 'sm')}手动开启</button>`
+      : `<button type="button" class="btn sm" data-action="retry-task" data-id="${id}">${icon('retry', 'sm')}${task.status === 'done' ? '重跑' : '重试'}</button>`;
+  }
   return '';
 }
 
@@ -956,20 +1082,87 @@ function execProp(task) {
     ${task.status !== 'running' ? `<button type="button" class="link-btn" data-action="edit-exec" data-id="${esc(task.id)}">换</button>` : ''}`);
 }
 
-function overviewTab(task, pending, links) {
+function roundDotStatus(status) {
+  if (status === 'timeout') return 'failed';
+  if (status === 'interrupted') return 'cancelled';
+  return status || 'done';
+}
+
+function roundCardHtml(task, r, { multi = false } = {}) {
+  const id = esc(task.id);
+  const isError = r.status === 'failed' || r.status === 'timeout';
+  const took = r.startedAt && r.finishedAt ? durationText(new Date(r.finishedAt) - new Date(r.startedAt)) : '';
+  const statusText = r.status === 'done'
+    ? (OUTCOME_LABEL[r.outcome] || '本轮已结束')
+    : (RUN_STATUS_LABEL[r.status] || STATUS_LABEL[r.status] || r.status);
+  const heading = multi
+    ? `<span class="sdot" data-s="${esc(roundDotStatus(r.status))}"></span><span>第 ${r.index} 轮 · ${esc(statusText)}</span><small class="round-meta">${esc(workerLabel(r.worker))}${r.finishedAt || r.startedAt ? ` · ${clock(r.finishedAt || r.startedAt)}` : ''}${took ? ` · ${esc(took)}` : ''}</small>`
+    : isError
+      ? `${icon('alert', 'sm')}没做成，原因是`
+      : '结果';
+  const body = r.result
+    ? `<div class="${isError ? 'pre' : 'prose'}">${isError ? esc(r.result) : md(r.result)}</div>`
+    : `<p class="muted small">${r.status === 'running' ? '本轮正在执行中，完成后结果会显示在这里…' : '本轮没有产出结果文本。'}</p>`;
+  return `
+    <div class="result-card ${isError ? 'is-error' : ''}">
+      <div class="result-head">
+        <h4>${heading}</h4>
+        ${r.result ? `<button type="button" class="icon-btn xs" data-action="copy-result" data-id="${id}" data-round="${r.index}" title="复制这一轮的结果">${icon('copy', 'sm')}</button>` : ''}
+      </div>
+      ${r.note ? `<div class="round-note">${esc(r.note)}</div>` : ''}
+      ${body}
+    </div>`;
+}
+
+function resultSection(task, rawRounds = []) {
+  const rounds = rawRounds.length
+    ? rawRounds
+    : task.result
+      ? [{ index: 1, worker: task.worker, status: task.status, outcome: task.outcome, note: null, result: task.result, startedAt: task.started_at, finishedAt: task.finished_at }]
+      : [];
+  if (!rounds.length) return '';
+  const id = esc(task.id);
+  if (rounds.length === 1) {
+    if (!rounds[0].result && rounds[0].status === 'running') return '';
+    return `<section class="dsec">${roundCardHtml(task, rounds[0], { multi: false })}</section>`;
+  }
+
+  const latestWithResult = [...rounds].reverse().find((r) => r.result) || rounds[rounds.length - 1];
+  const prevCount = knownRoundCount.get(task.id);
+  const current = selectedRound.get(task.id);
+  if (prevCount !== rounds.length) {
+    knownRoundCount.set(task.id, rounds.length);
+    if (current == null || (typeof current === 'number' && prevCount != null && current >= prevCount)) {
+      selectedRound.set(task.id, latestWithResult.index);
+    }
+  }
+  let active = selectedRound.get(task.id);
+  if (active !== 'all' && !rounds.some((r) => r.index === active)) {
+    active = latestWithResult.index;
+    selectedRound.set(task.id, active);
+  }
+
+  const shown = active === 'all' ? rounds : [rounds.find((r) => r.index === active) || latestWithResult];
+  return `
+    <section class="dsec">
+      <div class="round-bar" role="tablist" aria-label="按轮次查看结果">
+        ${rounds.map((r) => `
+          <button type="button" role="tab" class="round-tab ${active === r.index ? 'is-active' : ''}" aria-selected="${active === r.index}" data-action="select-round" data-id="${id}" data-round="${r.index}" title="第 ${r.index} 轮 · ${esc(RUN_STATUS_LABEL[r.status] || r.status)}${r.note ? `\n${r.note}` : ''}">
+            <span class="sdot" data-s="${esc(roundDotStatus(r.status))}"></span>第 ${r.index} 轮
+          </button>`).join('')}
+        <button type="button" role="tab" class="round-tab is-all ${active === 'all' ? 'is-active' : ''}" aria-selected="${active === 'all'}" data-action="select-round" data-id="${id}" data-round="all" title="把所有轮次的结果一次展开查看">全部 ${rounds.length} 轮</button>
+      </div>
+      <div class="round-cards">${shown.map((r) => roundCardHtml(task, r, { multi: true })).join('')}</div>
+    </section>`;
+}
+
+function overviewTab(task, pending, links, rounds = []) {
   const id = esc(task.id);
   return `
     ${pending ? `<section class="dsec">${approvalBlock(task, pending)}</section>` : ''}
     ${task.status === 'running' ? `
       <section class="dsec"><div class="dbox progress-box"><span class="spinner"></span><span data-progress-text="${id}">${esc(task.progress || '执行中，等 Worker 回传进度…')}</span>${elapsedHtml(task)}<span class="grow"></span><button type="button" class="link-btn" data-action="detail-tab" data-id="${id}" data-tab="panel">查看工作面板 →</button></div></section>` : ''}
-    ${task.result ? `
-      <section class="dsec">
-        <div class="result-card ${task.status === 'failed' ? 'is-error' : ''}">
-          <div class="result-head"><h4>${task.status === 'failed' ? `${icon('alert', 'sm')}没做成，原因是` : '结果'}</h4>
-            <button type="button" class="icon-btn xs" data-action="copy-result" data-id="${id}" title="复制">${icon('copy', 'sm')}</button></div>
-          <div class="${task.status === 'failed' ? 'pre' : 'prose'}">${task.status === 'failed' ? esc(task.result) : md(task.result)}</div>
-        </div>
-      </section>` : ''}
+    ${resultSection(task, rounds)}
     ${pending ? '' : `<section class="dsec">${replyBox(task, null)}</section>`}
     <section class="dsec props">
       ${classify.classificationProp(task) ? prop('归类', classify.classificationProp(task)) : ''}
@@ -1072,12 +1265,12 @@ function execTab(task, runs) {
       </div>
     </section>
     <section class="dsec props">${execProp(task)}</section>
-    ${runsHtml(runs) || '<p class="muted small">还没有执行记录。</p>'}`;
+    ${runsHtml(runs, task.id) || '<p class="muted small">还没有执行记录。</p>'}`;
 }
 
-function logTab(task, events) {
+function logTab(task, events, rounds = []) {
   return `
-    ${roundsSection(task, events)}
+    ${roundsSection(task, events, rounds)}
     <section class="dsec">
       <ul class="timeline">
         ${(events || []).map((e) => `
@@ -1089,7 +1282,7 @@ function logTab(task, events) {
     </section>`;
 }
 
-function renderDetail({ task, events, activity = [], permissions = null, approval, runs, links }, mode) {
+function renderDetail({ task, events, activity = [], permissions = null, approval, runs, rounds = [], links }, mode) {
   const container = mode === 'drawer' ? $('#drawer') : $('#task-pane');
   if (!container) return;
   const pending = approval && approval.status === 'pending' ? approval : null;
@@ -1097,7 +1290,7 @@ function renderDetail({ task, events, activity = [], permissions = null, approva
   const scrollTop = container.scrollTop;
   const sameTask = container.dataset.taskId === task.id;
   const tab = detailTabs.get(task.id) || 'overview';
-  const rounds = (events || []).filter((e) => e.type === 'task/followup').length;
+  const roundCount = rounds.length > 1 ? rounds.length : ((events || []).filter((e) => e.type === 'task/followup').length ? (events || []).filter((e) => e.type === 'task/followup').length + 1 : 0);
   keepApprovalFocus(() => {
     container.dataset.taskId = task.id;
     container.innerHTML = `
@@ -1105,6 +1298,7 @@ function renderDetail({ task, events, activity = [], permissions = null, approva
         <header class="dhead">
           <div class="dhead-bar">
             ${statusControl(task)}
+            ${priorityControl(task)}
             ${task.parent_id ? parentLink(task, 'sm') : ''}
             <span class="grow"></span>
             ${primaryAction(task)}
@@ -1117,11 +1311,11 @@ function renderDetail({ task, events, activity = [], permissions = null, approva
             ${task.tokens ? `<span>${tokensText(task.tokens)} tokens</span>` : ''}
           </div>
           <nav class="dtabs" role="tablist">
-            ${TABS.map(([key, label]) => `<button type="button" role="tab" class="dtab ${tab === key ? 'is-active' : ''}" aria-selected="${tab === key}" data-action="detail-tab" data-id="${id}" data-tab="${key}">${label}${key === 'panel' && (activity.length || task.status === 'running') ? `<em data-panel-count="${id}">${activity.length || '实时'}</em>` : ''}${key === 'log' && rounds ? `<em>${rounds + 1} 轮</em>` : ''}</button>`).join('')}
+            ${TABS.map(([key, label]) => `<button type="button" role="tab" class="dtab ${tab === key ? 'is-active' : ''}" aria-selected="${tab === key}" data-action="detail-tab" data-id="${id}" data-tab="${key}">${label}${key === 'overview' && roundCount > 1 ? `<em>${roundCount} 轮</em>` : ''}${key === 'panel' && (activity.length || task.status === 'running') ? `<em data-panel-count="${id}">${activity.length || '实时'}</em>` : ''}${key === 'log' && roundCount > 1 ? `<em>${roundCount} 轮</em>` : ''}</button>`).join('')}
           </nav>
         </header>
         <div class="dbody">
-          ${tab === 'panel' ? panelTab(task, pending, activity, permissions) : tab === 'exec' ? execTab(task, runs) : tab === 'log' ? logTab(task, events) : overviewTab(task, pending, links)}
+          ${tab === 'panel' ? panelTab(task, pending, activity, permissions) : tab === 'exec' ? execTab(task, runs) : tab === 'log' ? logTab(task, events, rounds) : overviewTab(task, pending, links, rounds)}
         </div>
       </article>`;
   });
@@ -1133,11 +1327,23 @@ function renderDetail({ task, events, activity = [], permissions = null, approva
 
 function taskMenu(anchor, task) {
   const running = task.status === 'running';
+  const paused = isQueuePaused();
+  const canComplete = ['done', 'cancelled', 'held', 'failed'].includes(task.status);
   const items = [
+    paused && ['queued', 'held', 'done', 'failed', 'cancelled'].includes(task.status)
+      ? { label: '手动开启执行', icon: 'play', onSelect: () => startTask(task.id) } : null,
+    paused && task.status === 'held'
+      ? { label: '加入队列（待恢复调度）', icon: 'clock', onSelect: () => releaseTask(task.id) } : null,
+    canComplete && !task.archived
+      ? { label: '标记已完成并归档', icon: 'check', onSelect: () => setOutcome(task.id, 'completed') } : null,
+    task.archived
+      ? { label: '取消归档（回到列表）', icon: 'refresh', onSelect: () => unarchiveTask(task.id) } : null,
+    !task.archived && priorityMeta(task.priority).value !== 1
+      ? { label: '设为最高优先级（P1 紧急）', icon: 'up', onSelect: () => setPriority(task.id, 1) } : null,
     !running ? { label: '编辑任务', icon: 'edit', onSelect: () => editTask(task.id) } : null,
     !running ? { label: '换 Worker / 工作目录…', icon: 'cpu', onSelect: () => editExec(task.id) } : null,
     !running && task.status !== 'held' ? { label: '转为只跟踪（不执行）', icon: 'pause', onSelect: () => holdTask(task.id) } : null,
-    task.status === 'held' ? { label: '停掉（不再跟踪）', icon: 'stop', onSelect: () => cancelTask(task.id) } : null,
+    task.status === 'held' && !task.archived ? { label: '停掉（不再跟踪）', icon: 'stop', onSelect: () => cancelTask(task.id) } : null,
     task.result ? { label: '复制结果', icon: 'copy', onSelect: () => copyText(task.result, '结果已复制。') } : null,
     replySourceOf(task) ? { label: '发回原会话', icon: 'reply', onSelect: () => openReplyDialog(task.id) } : null,
     task.status === 'done' && !task.workflow_id ? { label: '总结成流程', icon: 'flow', onSelect: () => learnTask({ dataset: { id: task.id }, disabled: false }) } : null
@@ -1149,10 +1355,54 @@ function taskMenu(anchor, task) {
 }
 
 function outcomeMenu(anchor, task) {
-  openMenu(anchor, [
-    { heading: '这件事算不算做完了？' },
-    ...OUTCOME_OPTIONS.map(([value, label]) => ({ label, checked: (task.outcome || '') === value, onSelect: () => setOutcome(task.id, value) }))
-  ], { align: 'start' });
+  const paused = isQueuePaused();
+  if (task.archived) {
+    const restoreLabel = task.status === 'done' ? '本轮已结束' : (STATUS_LABEL[task.status] || task.status);
+    openMenu(anchor, [
+      { heading: '任务已归档' },
+      { label: '已完成（已归档）', checked: true, onSelect: () => {} },
+      { label: `恢复为「${restoreLabel}」（回到列表）`, icon: 'refresh', onSelect: () => unarchiveTask(task.id) }
+    ], { align: 'start' });
+    return;
+  }
+  if (task.status === 'done') {
+    openMenu(anchor, [
+      { heading: '这件事算不算做完了？' },
+      ...OUTCOME_OPTIONS.map(([value, label]) => ({ label, checked: (task.outcome || '') === value, onSelect: () => setOutcome(task.id, value) }))
+    ], { align: 'start' });
+    return;
+  }
+  if (task.status === 'cancelled') {
+    openMenu(anchor, [
+      { heading: '切换状态' },
+      { label: '停下了', checked: true, onSelect: () => {} },
+      { label: '已完成（归档）', icon: 'check', onSelect: () => setOutcome(task.id, 'completed') },
+      'divider',
+      { label: '转为只跟踪', icon: 'pause', onSelect: () => holdTask(task.id) },
+      { label: paused ? '手动开启（重试）' : '重试', icon: paused ? 'play' : 'retry', onSelect: () => (paused ? startTask(task.id) : retryTask(task.id)) }
+    ], { align: 'start' });
+    return;
+  }
+  if (task.status === 'held') {
+    openMenu(anchor, [
+      { heading: '切换状态' },
+      { label: '只跟踪', checked: true, onSelect: () => {} },
+      { label: '已完成（归档）', icon: 'check', onSelect: () => setOutcome(task.id, 'completed') },
+      'divider',
+      { label: paused ? '手动开启' : '开始执行', icon: 'play', onSelect: () => (paused ? startTask(task.id) : releaseTask(task.id)) },
+      { label: '停掉（不再跟踪）', icon: 'stop', onSelect: () => cancelTask(task.id) }
+    ], { align: 'start' });
+    return;
+  }
+  if (task.status === 'failed') {
+    openMenu(anchor, [
+      { heading: '切换状态' },
+      { label: '没做成', checked: true, onSelect: () => {} },
+      { label: '已完成（归档）', icon: 'check', onSelect: () => setOutcome(task.id, 'completed') },
+      'divider',
+      { label: '转为只跟踪', icon: 'pause', onSelect: () => holdTask(task.id) }
+    ], { align: 'start' });
+  }
 }
 
 async function applyTaskPermission(taskId, level, scope) {
@@ -1209,17 +1459,146 @@ function sourceMenu(anchor, task, linkId) {
   ]);
 }
 
-async function setOutcome(id, value) {
+function priorityMenu(anchor, task) {
+  const current = priorityMeta(task.priority).value;
+  openMenu(anchor, [
+    { heading: '调整优先级（高优先级先执行）' },
+    ...PRIORITY_LEVELS.map((p) => ({
+      label: p.full,
+      checked: current === p.value,
+      onSelect: () => setPriority(task.id, p.value)
+    }))
+  ], { align: 'start' });
+}
+
+async function setPriority(id, value) {
+  const p = priorityMeta(value);
   try {
-    const data = await api(`/api/tasks/${id}`, { method: 'PATCH', body: { outcome: value || null } });
-    upsertTask(data.task);
+    const data = await api(`/api/tasks/${id}`, { method: 'PATCH', body: { priority: p.value } });
+    if (data.task) upsertTask(data.task);
     changed('tasks');
     renderTaskList();
     refreshTaskDetail(id);
-    toast(value ? `已标记为「${OUTCOME_LABEL[value]}」。` : '已恢复为「本轮结束（未确认完成）」。');
+    toast(`优先级已调整为「${p.tag} · ${p.label}」。`);
   } catch (err) {
     toast(err.message);
   }
+}
+
+async function setOutcome(id, value) {
+  try {
+    const data = await api(`/api/tasks/${id}`, { method: 'PATCH', body: { outcome: value || null } });
+    if (data.stats) state.stats = { ...state.stats, ...data.stats };
+    if (data.task?.archived) {
+      removeTask(id);
+      changed('stats');
+      toast('已标记为「已完成」并归档，不再在任务列表展示。', 3200);
+      return;
+    }
+    upsertTask(data.task);
+    changed('tasks', 'stats');
+    renderTaskList();
+    refreshTaskDetail(id);
+    toast(value ? `已标记为「${OUTCOME_LABEL[value]}」。` : '已恢复为「本轮已结束」。');
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function unarchiveTask(id) {
+  try {
+    const data = await api(`/api/tasks/${id}`, { method: 'PATCH', body: { archived: false } });
+    if (data.task) upsertTask(data.task);
+    if (data.stats) state.stats = { ...state.stats, ...data.stats };
+    changed('tasks', 'stats');
+    renderTaskList();
+    refreshTaskDetail(id);
+    toast('已取消归档，回到任务列表。');
+    return data.task;
+  } catch (err) {
+    toast(err.message);
+    return null;
+  }
+}
+
+async function startTask(taskId) {
+  try {
+    const data = await api(`/api/tasks/${taskId}/start`, { method: 'POST' });
+    if (data.task) upsertTask(data.task);
+    if (data.stats) state.stats = { ...state.stats, ...data.stats };
+    changed('tasks', 'stats');
+    refreshTaskDetail(taskId);
+    toast('已手动开启执行。');
+  } catch (err) {
+    toast(err.message, 4000);
+    import('./sync.js').then((m) => m.resync()).catch(() => {});
+  }
+}
+
+async function openArchivedDialog() {
+  openDialog({
+    title: '已归档任务（已完成）',
+    desc: '标记为「已完成」的任务会归档在这里，不再出现在任务列表。可以随时查看详情或恢复回列表。',
+    wide: true,
+    readonly: true,
+    body: `
+      <label class="search">
+        <svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4-4"/></svg>
+        <input id="archived-dialog-search" type="search" placeholder="搜索已归档任务的标题或指令…" autocomplete="off" />
+      </label>
+      <div id="archived-dialog-list" class="row-list archived-list"><div class="empty"><span class="spinner"></span><p>读取已归档任务…</p></div></div>`
+  });
+  let items = [];
+  const render = (query = '') => {
+    const box = $('#archived-dialog-list');
+    if (!box) return;
+    const q = String(query || '').trim().toLowerCase();
+    const list = q ? items.filter((t) => `${t.title} ${t.prompt || ''} ${t.id}`.toLowerCase().includes(q)) : items;
+    if (!list.length) {
+      box.innerHTML = `<p class="note">${q ? '没有搜到匹配的已归档任务。' : '还没有已归档的任务。'}</p>`;
+      return;
+    }
+    box.innerHTML = list.map((t) => `
+      <div class="lrow" data-archived-row="${esc(t.id)}">
+        <div class="lrow-main">
+          <b>${esc(t.title)}</b>
+          <small>原状态：${esc(t.status === 'done' ? '本轮已结束' : STATUS_LABEL[t.status] || t.status)} · 归档于 ${timeAgo(t.archived_at || t.finished_at || t.updated_at)}</small>
+        </div>
+        <div class="lrow-actions">
+          <button type="button" class="btn xs ghost" data-archived-view="${esc(t.id)}">查看</button>
+          <button type="button" class="btn xs" data-archived-restore="${esc(t.id)}">恢复到列表</button>
+        </div>
+      </div>`).join('');
+  };
+  try {
+    const data = await api('/api/tasks?archived=1&limit=150');
+    items = data.tasks || [];
+    render();
+  } catch (err) {
+    const box = $('#archived-dialog-list');
+    if (box) box.innerHTML = `<p class="note">${esc(err.message)}</p>`;
+    return;
+  }
+  const search = $('#archived-dialog-search');
+  search?.addEventListener('input', (e) => render(e.target.value));
+  $('#archived-dialog-list')?.addEventListener('click', async (event) => {
+    const viewBtn = event.target.closest('[data-archived-view]');
+    if (viewBtn) {
+      $('#dialog')?.close();
+      openDrawer(viewBtn.dataset.archivedView);
+      return;
+    }
+    const restoreBtn = event.target.closest('[data-archived-restore]');
+    if (!restoreBtn) return;
+    restoreBtn.disabled = true;
+    const restored = await unarchiveTask(restoreBtn.dataset.archivedRestore);
+    if (restored) {
+      items = items.filter((t) => t.id !== restored.id);
+      render(search?.value || '');
+    } else if (restoreBtn.isConnected) {
+      restoreBtn.disabled = false;
+    }
+  });
 }
 
 function editExec(taskId) {
@@ -1396,7 +1775,9 @@ function editTask(taskId) {
         <label class="field"><span>Worker</span>
           <select name="worker">${workerIds().map((w) => `<option value="${esc(w)}" ${task.worker === w ? 'selected' : ''}>${esc(workerLabel(w))}</option>`).join('')}</select>
         </label>
-        <label class="field"><span>优先级（1 最高）</span><input name="priority" type="number" min="1" max="5" value="${task.priority || 2}" /></label>
+        <label class="field"><span>优先级</span>
+          <select name="priority">${PRIORITY_LEVELS.map((p) => `<option value="${p.value}" ${priorityMeta(task.priority).value === p.value ? 'selected' : ''}>${esc(p.full)}</option>`).join('')}</select>
+        </label>
       </div>`,
     okText: '保存',
     onSubmit: async (values) => {
@@ -1423,14 +1804,17 @@ function newTask() {
         <label class="field"><span>Worker</span>
           <select name="worker"><option value="">自动（兜底 Worker）</option>${workerIds().map((worker) => `<option value="${esc(worker)}">${esc(workerLabel(worker))}</option>`).join('')}</select>
         </label>
-        ${workspaces.length ? `<label class="field"><span>工作区</span><select name="cwd">${workspaceOptions()}</select></label>` : ''}
+        <label class="field"><span>优先级</span>
+          <select name="priority">${PRIORITY_LEVELS.map((p) => `<option value="${p.value}" ${p.value === 2 ? 'selected' : ''}>${esc(p.full)}</option>`).join('')}</select>
+        </label>
       </div>
+      ${workspaces.length ? `<label class="field"><span>工作区</span><select name="cwd">${workspaceOptions()}</select></label>` : ''}
       <label class="switch-row"><span><b>只跟踪，不执行</b><small>留在列表里看状态，调度器不会去做；之后想做再点「开始执行」。</small></span><input type="checkbox" class="switch" name="held" /></label>`,
     okText: '加入队列',
-    onSubmit: async ({ title, prompt, worker, cwd, held }) => {
+    onSubmit: async ({ title, prompt, worker, priority, cwd, held }) => {
       if (!title.trim() || !prompt.trim()) throw new Error('任务名和指令都要填');
       const track = held === true;
-      const data = await api('/api/tasks', { method: 'POST', body: { title, prompt, worker, ...(cwd ? { cwd } : {}), held: track } });
+      const data = await api('/api/tasks', { method: 'POST', body: { title, prompt, worker, priority: Number(priority) || 2, ...(cwd ? { cwd } : {}), held: track } });
       upsertTask(data.task);
       changed('tasks');
       toast(track ? '已加入，只跟踪不执行。' : '任务已进队列。');
@@ -1490,6 +1874,8 @@ document.addEventListener('click', async (event) => {
   else if (action === 'cancel-task') { el.disabled = true; try { await cancelTask(id); } finally { if (el.isConnected) el.disabled = false; } }
   else if (action === 'retry-task') { el.disabled = true; try { await retryTask(id); } finally { if (el.isConnected) el.disabled = false; } }
   else if (action === 'release-task') { el.disabled = true; try { await releaseTask(id); } finally { if (el.isConnected) el.disabled = false; } }
+  else if (action === 'start-task') { el.disabled = true; try { await startTask(id); } finally { if (el.isConnected) el.disabled = false; } }
+  else if (action === 'unarchive-task') { el.disabled = true; try { await unarchiveTask(id); } finally { if (el.isConnected) el.disabled = false; } }
   else if (action === 'edit-task') editTask(id);
   else if (action === 'delete-task') deleteTask(id);
   else if (action === 'edit-exec') editExec(id);
@@ -1498,21 +1884,39 @@ document.addEventListener('click', async (event) => {
     const open = box.classList.toggle('is-open');
     el.textContent = open ? '收起' : '展开全部';
   }
-  else if (action === 'task-more' || action === 'outcome-menu' || action === 'source-menu' || action === 'perm-menu') {
+  else if (action === 'task-more' || action === 'outcome-menu' || action === 'priority-menu' || action === 'source-menu' || action === 'perm-menu') {
     const cached = detailCache.get(id);
     const task = cached?.task || taskById(id);
     if (!task) return;
     if (action === 'task-more') taskMenu(el, task);
     else if (action === 'outcome-menu') outcomeMenu(el, task);
+    else if (action === 'priority-menu') priorityMenu(el, task);
     else if (action === 'perm-menu') permissionMenu(el, task, cached?.permissions || null);
     else sourceMenu(el, task, el.dataset.link);
   } else if (action === 'detail-tab') {
     detailTabs.set(id, el.dataset.tab);
     const data = detailCache.get(id);
     if (data) renderDetail(data, el.closest('#drawer') ? 'drawer' : 'pane');
+  } else if (action === 'select-round') {
+    selectedRound.set(id, el.dataset.round === 'all' ? 'all' : Number(el.dataset.round));
+    const data = detailCache.get(id);
+    if (data) renderDetail(data, el.closest('#drawer') ? 'drawer' : 'pane');
+  } else if (action === 'jump-round') {
+    detailTabs.set(id, 'overview');
+    selectedRound.set(id, Number(el.dataset.round));
+    const data = detailCache.get(id);
+    if (data) renderDetail(data, el.closest('#drawer') ? 'drawer' : 'pane');
   }
   else if (action === 'learn-task') learnTask(el);
-  else if (action === 'copy-result') copyText(detailCache.get(id)?.task?.result || taskById(id)?.result || '', '结果已复制。');
+  else if (action === 'copy-result') {
+    const cached = detailCache.get(id);
+    const roundIdx = el.dataset.round ? Number(el.dataset.round) : null;
+    const text = (roundIdx && cached?.rounds?.find((r) => r.index === roundIdx)?.result)
+      || cached?.task?.result
+      || taskById(id)?.result
+      || '';
+    copyText(text, roundIdx && (cached?.rounds?.length || 0) > 1 ? `第 ${roundIdx} 轮结果已复制。` : '结果已复制。');
+  }
 });
 
 $('#task-list')?.addEventListener('click', (event) => {
@@ -1522,8 +1926,17 @@ $('#task-list')?.addEventListener('click', (event) => {
   else openDrawer(row.dataset.selectTask);
 });
 
-// 列表里上下键切换任务。
+// 列表里上下键切换任务，回车 / 空格打开。
 $('#task-list')?.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' || event.key === ' ') {
+    const row = event.target.closest?.('[data-select-task]');
+    if (row) {
+      event.preventDefault();
+      if (isWide()) selectTask(row.dataset.selectTask);
+      else openDrawer(row.dataset.selectTask);
+      return;
+    }
+  }
   if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
   const rows = $$('#task-list .trow');
   const index = rows.indexOf(document.activeElement);
@@ -1532,6 +1945,147 @@ $('#task-list')?.addEventListener('keydown', (event) => {
     event.preventDefault();
     next.focus();
     if (isWide()) selectTask(next.dataset.selectTask);
+  }
+});
+
+// 拖拽排序：松手后把新的顺序和优先级写回主机。
+let draggingTaskId = null;
+let draggingTaskGroup = '';
+
+function clearTaskDropMarks() {
+  const list = $('#task-list');
+  if (!list) return;
+  list.classList.remove('is-dragging-priority');
+  list.querySelectorAll('.is-dragging, .is-drop-before, .is-drop-after, .is-drop-section')
+    .forEach((el) => el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after', 'is-drop-section'));
+}
+
+async function applyTaskReorder(ids, movedId, nextPriority) {
+  const prev = taskById(movedId);
+  const prevPriority = prev ? priorityMeta(prev.priority).value : null;
+  // 乐观更新本地状态，避免松手瞬间列表闪回原位置。
+  for (let i = 0; i < ids.length; i += 1) {
+    const t = taskById(ids[i]);
+    if (t) t.sort_order = (i + 1) * 10;
+  }
+  if (prev && nextPriority != null) prev.priority = nextPriority;
+  renderTaskList();
+  try {
+    const data = await api('/api/tasks/order', {
+      method: 'PUT',
+      body: { ids, movedId, priority: nextPriority }
+    });
+    for (const t of data.tasks || []) upsertTask(t);
+    changed('tasks');
+    refreshTaskDetail(movedId);
+    if (prevPriority !== null && nextPriority != null && prevPriority !== nextPriority) {
+      const p = priorityMeta(nextPriority);
+      toast(`已调整为「${p.tag} · ${p.label}」。`);
+    } else {
+      toast('已调整任务顺序。');
+    }
+  } catch (err) {
+    toast(err.message);
+    import('./sync.js').then((m) => m.resync()).catch(() => {});
+  }
+}
+
+$('#task-list')?.addEventListener('dragstart', (event) => {
+  const row = event.target.closest?.('[data-select-task][data-drag-group]');
+  if (!row || !row.dataset.dragGroup) return;
+  draggingTaskId = row.dataset.selectTask;
+  draggingTaskGroup = row.dataset.dragGroup;
+  row.classList.add('is-dragging');
+  if (groupBy() === 'priority') $('#task-list')?.classList.add('is-dragging-priority');
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', draggingTaskId);
+  }
+});
+
+$('#task-list')?.addEventListener('dragover', (event) => {
+  if (!draggingTaskId) return;
+  const list = $('#task-list');
+  const row = event.target.closest?.('[data-select-task][data-drag-group]');
+  if (row && row.dataset.dragGroup === draggingTaskGroup && row.dataset.selectTask !== draggingTaskId) {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    const rect = row.getBoundingClientRect();
+    const after = event.clientY > rect.top + rect.height / 2;
+    list?.querySelectorAll('.is-drop-before, .is-drop-after, .is-drop-section')
+      .forEach((el) => el.classList.remove('is-drop-before', 'is-drop-after', 'is-drop-section'));
+    row.classList.add(after ? 'is-drop-after' : 'is-drop-before');
+    return;
+  }
+  if (groupBy() === 'priority') {
+    const sec = event.target.closest?.('.tsec[data-priority]');
+    if (sec) {
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+      list?.querySelectorAll('.is-drop-before, .is-drop-after, .is-drop-section')
+        .forEach((el) => el.classList.remove('is-drop-before', 'is-drop-after', 'is-drop-section'));
+      sec.classList.add('is-drop-section');
+    }
+  }
+});
+
+$('#task-list')?.addEventListener('dragend', () => {
+  draggingTaskId = null;
+  draggingTaskGroup = '';
+  clearTaskDropMarks();
+});
+
+$('#task-list')?.addEventListener('drop', async (event) => {
+  if (!draggingTaskId) return;
+  event.preventDefault();
+  const sourceId = draggingTaskId;
+  const group = draggingTaskGroup;
+  const by = groupBy();
+  const targetRow = event.target.closest?.('[data-select-task][data-drag-group]');
+  const validRow = targetRow && targetRow.dataset.dragGroup === group && targetRow.dataset.selectTask !== sourceId ? targetRow : null;
+  const after = validRow?.classList.contains('is-drop-after');
+  const targetSec = by === 'priority' ? event.target.closest?.('.tsec[data-priority]') : null;
+  draggingTaskId = null;
+  draggingTaskGroup = '';
+  clearTaskDropMarks();
+
+  if (validRow) {
+    if (by === 'priority') {
+      const destSec = validRow.closest('.tsec[data-priority]');
+      const nextPriority = Number(destSec?.dataset.priority) || priorityMeta(taskById(validRow.dataset.selectTask)?.priority).value;
+      const ids = $$('[data-select-task]', destSec).map((el) => el.dataset.selectTask).filter((id) => id !== sourceId);
+      let to = ids.indexOf(validRow.dataset.selectTask);
+      if (to < 0) return;
+      if (after) to += 1;
+      ids.splice(to, 0, sourceId);
+      await applyTaskReorder(ids, sourceId, nextPriority);
+      return;
+    }
+    const ids = $$(`#task-list [data-select-task][data-drag-group="${CSS.escape(group)}"]`).map((el) => el.dataset.selectTask);
+    const from = ids.indexOf(sourceId);
+    if (from < 0) return;
+    ids.splice(from, 1);
+    let to = ids.indexOf(validRow.dataset.selectTask);
+    if (to < 0) return;
+    if (after) to += 1;
+    ids.splice(to, 0, sourceId);
+    const prevTask = to > 0 ? taskById(ids[to - 1]) : null;
+    const nextTask = to < ids.length - 1 ? taskById(ids[to + 1]) : null;
+    const targetTask = taskById(validRow.dataset.selectTask);
+    const minP = prevTask ? priorityMeta(prevTask.priority).value : 1;
+    const maxP = nextTask ? priorityMeta(nextTask.priority).value : 5;
+    const desired = priorityMeta(targetTask?.priority).value;
+    const nextPriority = Math.min(maxP, Math.max(minP, desired));
+    await applyTaskReorder(ids, sourceId, nextPriority);
+    return;
+  }
+
+  if (targetSec) {
+    const nextPriority = Number(targetSec.dataset.priority);
+    if (!nextPriority) return;
+    const ids = $$('[data-select-task]', targetSec).map((el) => el.dataset.selectTask).filter((id) => id !== sourceId);
+    ids.push(sourceId);
+    await applyTaskReorder(ids, sourceId, nextPriority);
   }
 });
 
@@ -1585,6 +2139,7 @@ $('#task-search')?.addEventListener('input', (event) => {
 $('#new-task-btn')?.addEventListener('click', newTask);
 $('#queue-toggle')?.addEventListener('click', toggleQueue);
 $('#status-queue-toggle')?.addEventListener('click', toggleQueue);
+$('#archived-tasks-btn')?.addEventListener('click', openArchivedDialog);
 
 on('tasks', () => { if (state.view === 'tasks') renderTaskList(); });
 on('plugins', () => { if (state.view === 'tasks') renderTaskList(); });

@@ -780,18 +780,18 @@ export function attach(tasks) {
 
 function rollupOf(categoryId) {
   const rows = db.prepare(`
-    SELECT t.status, t.outcome FROM task_assignments a JOIN tasks t ON t.id = a.task_id
+    SELECT t.status, t.outcome, t.archived FROM task_assignments a JOIN tasks t ON t.id = a.task_id
     WHERE a.category_id = ? AND a.state = 'member'
   `).all(categoryId);
   const count = (fn) => rows.filter(fn).length;
   return {
     members: rows.length,
-    done: count((row) => row.status === 'done'),
-    finished: count((row) => FINISHED.has(row.status)),
-    active: count((row) => !FINISHED.has(row.status)),
-    running: count((row) => row.status === 'running'),
-    waiting: count((row) => row.status === 'waiting_approval'),
-    failed: count((row) => row.status === 'failed')
+    done: count((row) => row.status === 'done' || Boolean(row.archived)),
+    finished: count((row) => FINISHED.has(row.status) || Boolean(row.archived)),
+    active: count((row) => !FINISHED.has(row.status) && !row.archived),
+    running: count((row) => row.status === 'running' && !row.archived),
+    waiting: count((row) => row.status === 'waiting_approval' && !row.archived),
+    failed: count((row) => row.status === 'failed' && !row.archived)
   };
 }
 
@@ -941,7 +941,7 @@ bus.on(({ type, payload }) => {
       const before = assignmentRow(payload.task.id, 'relation');
       const after = route(payload.task.id);
       if ((before?.category_id || null) !== (after?.category_id || null)) changed([payload.task.id]);
-    } else if (type === 'task/finished' && payload?.task?.id) {
+    } else if ((type === 'task/finished' || type === 'task/archived' || type === 'task/unarchived') && payload?.task?.id) {
       for (const row of db.prepare('SELECT category_id FROM task_assignments WHERE task_id = ? AND category_id IS NOT NULL').all(payload.task.id)) touchCategory(row.category_id);
       bus.emit('categories/updated', {});
     }

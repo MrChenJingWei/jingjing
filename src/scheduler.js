@@ -47,21 +47,43 @@ export function touchTask(id) {
 // 归属变了（重算、手动归入、移出……）：重新推一次卡片。
 classification.onTasksChanged(touchTask);
 
-export function listTasks({ limit = 60, status, q = '' } = {}) {
-  const rows = status
-    ? db.prepare('SELECT * FROM tasks WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(status, limit)
-    : db.prepare(`
-        SELECT * FROM tasks
-        ORDER BY CASE status
-          WHEN 'waiting_approval' THEN 0
-          WHEN 'running' THEN 1
-          WHEN 'queued' THEN 2
-          WHEN 'held' THEN 3
-          WHEN 'failed' THEN 4
-          WHEN 'done' THEN 5
-          ELSE 6 END, created_at DESC
-        LIMIT ?
-      `).all(limit);
+export function listTasks({ limit = 60, status, q = '', archived = false } = {}) {
+  const archiveWhere = archived === 'all'
+    ? ''
+    : archived
+      ? 'COALESCE(archived, 0) = 1'
+      : 'COALESCE(archived, 0) = 0';
+  let rows;
+  if (status) {
+    const where = archiveWhere ? `status = ? AND ${archiveWhere}` : 'status = ?';
+    rows = db.prepare(`SELECT * FROM tasks WHERE ${where} ORDER BY created_at DESC LIMIT ?`).all(status, limit);
+  } else if (archived === true) {
+    rows = db.prepare(`
+      SELECT * FROM tasks
+      WHERE COALESCE(archived, 0) = 1
+      ORDER BY COALESCE(archived_at, finished_at, updated_at) DESC
+      LIMIT ?
+    `).all(limit);
+  } else {
+    const where = archiveWhere ? `WHERE ${archiveWhere}` : '';
+    rows = db.prepare(`
+      SELECT * FROM tasks
+      ${where}
+      ORDER BY CASE status
+        WHEN 'waiting_approval' THEN 0
+        WHEN 'running' THEN 1
+        WHEN 'queued' THEN 2
+        WHEN 'held' THEN 3
+        WHEN 'failed' THEN 4
+        WHEN 'done' THEN 5
+        ELSE 6 END,
+        priority ASC,
+        CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END ASC,
+        sort_order ASC,
+        created_at DESC
+      LIMIT ?
+    `).all(limit);
+  }
   const needle = String(q || '').trim().toLowerCase();
   const filtered = needle
     ? rows.filter((row) => `${row.title} ${row.prompt}`.toLowerCase().includes(needle))
@@ -199,6 +221,123 @@ export function setTaskPermission(taskId, { level, scope = 'task' } = {}) {
 
 export const taskRuns = lifecycle.listRuns;
 
+/**
+ * 任务的每一轮执行结果：优先读 task_runs 上保存的完整结果与本轮触发说明；
+ * 升级前跑过的老任务自动从 task_events、resume_payload.followup.transcript 和 tasks.result 回填。
+ */
+export function taskRounds(taskId) {
+  const task = getTask(taskId);
+  if (!task) return [];
+  const runs = lifecycle.listRuns(taskId);
+  const events = db.prepare(`
+    SELECT * FROM task_events
+    WHERE task_id = ?
+      AND type IN ('task/started', 'task/done', 'task/failed', 'task/cancelled', 'task/followup', 'task/retried', 'approval/resolved', 'task/waiting_approval')
+    ORDER BY id ASC
+  `).all(taskId).map((e) => ({ ...e, data: e.data ? JSON.parse(e.data) : null }));
+
+  const transcript = Array.isArray(task.resume_payload?.followup?.transcript)
+    ? task.resume_payload.followup.transcript
+    : [];
+
+  if (runs.length) {
+    const startIdx = runs.map((run) => events.findIndex((e) => e.type === 'task/started' && e.data?.runId === run.id));
+    const rounds = runs.map((run, i) => {
+      const fromIdx = startIdx[i] >= 0 ? startIdx[i] : 0;
+      const nextStart = startIdx.slice(i + 1).find((idx) => idx >= 0);
+      const toIdx = nextStart !== undefined ? nextStart : events.length;
+      const win = startIdx[i] >= 0
+        ? events.slice(fromIdx, toIdx)
+        : events.filter((e) => e.created_at >= run.started_at && (!runs[i + 1] || e.created_at < runs[i + 1].started_at));
+      const prevStart = i > 0 && startIdx[i - 1] >= 0 ? startIdx[i - 1] : 0;
+      const beforeWin = startIdx[i] >= 0 ? events.slice(prevStart, fromIdx) : [];
+
+      let note = run.prompt_note || null;
+      if (!note) {
+        const trigger = [...beforeWin].reverse().find((e) => ['task/followup', 'approval/resolved', 'task/retried'].includes(e.type));
+        if (trigger?.type === 'task/followup' && trigger.data?.text) note = `追问：${trigger.data.text}`;
+        else if (trigger?.type === 'approval/resolved' && trigger.data?.option) note = `拍板：${trigger.data.option}`;
+        else if (trigger?.type === 'task/retried') note = '重跑';
+      }
+
+      const terminal = [...win].reverse().find((e) => ['task/done', 'task/failed', 'task/cancelled'].includes(e.type));
+      let result = run.result || '';
+      if (!result && terminal) {
+        result = terminal.data?.summary || terminal.data?.error || terminal.data?.reason || '';
+      }
+      if (!result && run.error) result = run.error;
+
+      const tr = transcript.find((t) => Number(t.round) === i + 1);
+      if (tr?.result && tr.result.length > result.length) {
+        result = tr.result;
+      }
+
+      return {
+        index: i + 1,
+        runId: run.id,
+        worker: run.worker,
+        status: run.status,
+        outcome: run.outcome || (i === runs.length - 1 ? task.outcome || null : null),
+        note,
+        result: result || '',
+        error: run.error || null,
+        startedAt: run.started_at,
+        finishedAt: run.finished_at || null
+      };
+    });
+
+    const last = rounds[rounds.length - 1];
+    if (last && last.status !== 'running' && task.result && task.result.length > last.result.length) {
+      last.result = task.result;
+    }
+    return rounds;
+  }
+
+  const fallback = [];
+  let current = null;
+  for (const e of events) {
+    if (e.type === 'task/followup') {
+      current = { note: e.data?.text ? `追问：${e.data.text}` : null };
+    } else if (['task/done', 'task/failed', 'task/cancelled'].includes(e.type)) {
+      const status = e.type === 'task/done' ? 'done' : e.type === 'task/failed' ? 'failed' : 'cancelled';
+      fallback.push({
+        index: fallback.length + 1,
+        runId: null,
+        worker: task.worker,
+        status,
+        outcome: null,
+        note: current?.note || null,
+        result: e.data?.summary || e.data?.error || e.data?.reason || '',
+        error: e.type === 'task/failed' ? (e.data?.error || null) : null,
+        startedAt: e.created_at,
+        finishedAt: e.created_at
+      });
+      current = null;
+    }
+  }
+  if (fallback.length) {
+    const last = fallback[fallback.length - 1];
+    last.outcome = task.outcome || null;
+    if (task.result && task.result.length > last.result.length) last.result = task.result;
+    return fallback;
+  }
+  if (task.result) {
+    return [{
+      index: 1,
+      runId: task.run_id || null,
+      worker: task.worker,
+      status: task.status,
+      outcome: task.outcome || null,
+      note: null,
+      result: task.result,
+      error: task.error || null,
+      startedAt: task.started_at || task.created_at,
+      finishedAt: task.finished_at || task.updated_at
+    }];
+  }
+  return [];
+}
+
 export function pendingApprovals() {
   return db.prepare("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at DESC")
     .all()
@@ -211,16 +350,18 @@ export function getApproval(id) {
 
 export function stats() {
   const counts = Object.fromEntries(
-    db.prepare('SELECT status, COUNT(*) AS c FROM tasks GROUP BY status').all().map((r) => [r.status, r.c])
+    db.prepare('SELECT status, COUNT(*) AS c FROM tasks WHERE COALESCE(archived, 0) = 0 GROUP BY status').all().map((r) => [r.status, r.c])
   );
+  const archived = db.prepare('SELECT COUNT(*) AS c FROM tasks WHERE COALESCE(archived, 0) = 1').get().c;
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  const doneToday = db.prepare('SELECT COUNT(*) AS c FROM tasks WHERE status = ? AND finished_at >= ?')
-    .get('done', today.toISOString()).c;
+  const doneToday = db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE (status = 'done' OR outcome = 'completed') AND COALESCE(archived_at, finished_at) >= ?")
+    .get(today.toISOString()).c;
   const tokens = db.prepare('SELECT COALESCE(SUM(tokens),0) AS t, COALESCE(SUM(cost),0) AS c FROM tasks').get();
   const memories = db.prepare('SELECT COUNT(*) AS c FROM memories').get().c;
   return {
     counts,
+    archived,
     active: (counts.queued || 0) + (counts.running || 0) + (counts.waiting_approval || 0),
     doneToday,
     tokens: tokens.t,
@@ -324,7 +465,7 @@ export function findMergeableTask({ groupKey, worker, cwd }) {
   if (!groupKey) return null;
   const row = db.prepare(`
     SELECT * FROM tasks
-    WHERE status IN ('queued', 'held') AND group_key = ? AND worker = ? AND COALESCE(cwd, '') = COALESCE(?, '')
+    WHERE status IN ('queued', 'held') AND COALESCE(archived, 0) = 0 AND group_key = ? AND worker = ? AND COALESCE(cwd, '') = COALESCE(?, '')
     ORDER BY created_at ASC LIMIT 1
   `).get(groupKey, worker, cwd || '');
   return row ? rowTask(row) : null;
@@ -532,19 +673,30 @@ function askPermission(task, result, request, settings) {
   return approval;
 }
 
-async function execute(task) {
+async function execute(task, { manual = false, by = 'user' } = {}) {
   const settings = getSettings();
   const limits = workerLimits(task.worker);
   const controller = new AbortController();
-  const run = lifecycle.startRun(task);
   // 服务重启后带着断点恢复：只在这一次执行里传给 Worker，之后清掉标记。
   const recovery = task.resume_payload?.recovered || null;
+  // 上一轮被权限拦下、主人放开后接着跑：这句提示只用一次（Worker 用它代替任务原文继续会话）。
+  const permissionNote = task.resume_payload?.permission_note || null;
+  const resume = task.resume_payload?.approval || null;
+  const followup = task.resume_payload?.followup || null;
+  const promptNote = permissionNote
+    ? '权限放开后继续'
+    : resume
+      ? `拍板：${resume.answer || resume.options?.[resume.choice] || ''}`
+      : recovery
+        ? '服务重启后恢复继续'
+        : followup?.text
+          ? `追问：${followup.text}`
+          : null;
+  const run = lifecycle.startRun(task, { promptNote });
   if (recovery) {
     const { recovered: _drop, ...rest } = task.resume_payload;
     db.prepare('UPDATE tasks SET resume_payload = ? WHERE id = ?').run(JSON.stringify(rest), task.id);
   }
-  // 上一轮被权限拦下、主人放开后接着跑：这句提示只用一次（Worker 用它代替任务原文继续会话）。
-  const permissionNote = task.resume_payload?.permission_note || null;
   if (permissionNote) {
     const { permission_note: _drop, ...rest } = task.resume_payload;
     db.prepare('UPDATE tasks SET resume_payload = ? WHERE id = ?').run(JSON.stringify(rest), task.id);
@@ -600,7 +752,13 @@ async function execute(task) {
     progress: `已交给「${workerLabelOf(task.worker)}」，等待 Worker 回传进度…`,
     error: null
   });
-  event(task.id, 'task/started', { worker: task.worker, attempt: task.attempts + 1, runId: run.id, ...(recovery ? { recovery: true } : {}) });
+  event(task.id, 'task/started', {
+    worker: task.worker,
+    attempt: task.attempts + 1,
+    runId: run.id,
+    ...(recovery ? { recovery: true } : {}),
+    ...(manual ? { manual: true, by } : {})
+  });
   emitTask(getTask(task.id));
 
   // 取消或超时时不再等 Worker：即使插件不理会 signal，也能立刻释放槽位，且不会回头覆盖状态。
@@ -610,9 +768,9 @@ async function execute(task) {
 
   let outcome = 'failed';
   let outcomeError = null;
+  let runResult = null;
+  let runOutcome = null;
   try {
-    const resume = task.resume_payload?.approval || null;
-    const followup = task.resume_payload?.followup || null;
     // 任务在哪个工作区里跑、说到哪些项目/人/工具/文件：这些都算「触达点」，参与记忆召回。
     // 和对话用同一套装配：常驻 + 按需 + token 预算；Worker 拿到的 ctx.memories 就是这份。
     const recallRefs = matchEntities(`${task.title} ${task.prompt}`, { settings, cwd: task.cwd });
@@ -643,11 +801,17 @@ async function execute(task) {
     if (result === ABORTED || controller.signal.aborted) {
       outcome = abortOutcome(controller.signal.reason);
       finishAborted(task, limits, outcome);
+      if (outcome === 'timeout') {
+        runResult = `超过 ${limits.timeoutMinutes} 分钟还没跑完，已停止。超时不会自动重试；可以在 Worker 配置里调大超时后手动重试。`;
+      } else if (outcome === 'cancelled') {
+        runResult = getTask(task.id)?.result || '已停止';
+      }
       return;
     }
 
     if (result.status === 'needs_approval') {
       outcome = 'waiting_approval';
+      runResult = result.summary || '';
       const approvalId = uid('a_');
       const options = result.approval?.options || ['继续', '取消'];
       transaction(() => {
@@ -677,6 +841,7 @@ async function execute(task) {
 
     if (result.status === 'cancelled') {
       outcome = 'cancelled';
+      runResult = result.summary || '已取消';
       finalize(task.id, 'cancelled', {
         result: result.summary || '已取消',
         tokens: task.tokens + (result.tokens || 0)
@@ -686,6 +851,7 @@ async function execute(task) {
 
     if (result.status === 'failed') {
       outcomeError = result.summary;
+      runResult = result.summary || '';
       const attempts = (task.attempts || 0) + 1;
       const usage = {
         tokens: task.tokens + (result.tokens || 0),
@@ -718,13 +884,17 @@ async function execute(task) {
     const permissionRequest = permissionRequestFor(task, result, settings);
     if (permissionRequest) {
       outcome = 'waiting_approval';
+      runResult = result.summary || '';
       askPermission(task, result, permissionRequest, settings);
       return;
     }
     outcome = 'done';
     const summary = result.summary || '完成';
-    // Worker 给了结论（比如 proposed：方案等你确认）就记下；没给就留空，由列表从结果推断。
-    const declared = result.outcome || null;
+    // 静静做完只能进入「本轮已结束」或「等你处理」的中间结论（proposed / partial / blocked）；
+    // 最终「已完成（归档）」只能由主人手动确认，Worker 不得自行标记 completed。
+    const declared = result.outcome && result.outcome !== 'completed' ? result.outcome : null;
+    runResult = summary;
+    runOutcome = declared;
     if (declared) event(task.id, 'task/outcome', { from: task.outcome || null, to: declared, by: 'worker' });
     finalize(task.id, 'done', {
       result: summary,
@@ -764,15 +934,20 @@ async function execute(task) {
     if (controller.signal.aborted) {
       outcome = abortOutcome(controller.signal.reason);
       finishAborted(task, limits, outcome);
+      if (outcome === 'cancelled') runResult = getTask(task.id)?.result || '已停止';
     } else if (getTask(task.id)?.status === 'running') {
+      runResult = `执行出错：${err.message}`;
       finalize(task.id, 'failed', {
         error: err.message,
-        result: `执行出错：${err.message}`
+        result: runResult
       }, { data: { error: err.message } });
     }
   } finally {
     clearTimeout(timer);
-    lifecycle.finishRun(run.id, outcome, outcome === 'interrupted' ? SHUTDOWN_NOTE : outcomeError);
+    lifecycle.finishRun(run.id, outcome, outcome === 'interrupted' ? SHUTDOWN_NOTE : outcomeError, {
+      result: runResult,
+      outcome: runOutcome
+    });
     running.delete(task.id);
     pump();
     bus.emit('stats/updated', stats());
@@ -831,9 +1006,12 @@ function pump() {
     if (running.size >= limit) return;
     const perWorker = new Map();
     for (const item of running.values()) perWorker.set(item.worker, (perWorker.get(item.worker) || 0) + 1);
-    const queued = db.prepare(
-      "SELECT * FROM tasks WHERE status = 'queued' ORDER BY priority ASC, created_at ASC LIMIT 200"
-    ).all();
+    const queued = db.prepare(`
+      SELECT * FROM tasks
+      WHERE status = 'queued'
+      ORDER BY priority ASC, CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END ASC, sort_order ASC, created_at ASC
+      LIMIT 200
+    `).all();
     for (const row of queued) {
       if (running.size >= limit) break;
       // 某个 Worker 满了就跳过它的任务，让后面别的 Worker 的任务先跑。
@@ -1097,7 +1275,9 @@ export const TASK_OUTCOMES = OUTCOMES;
 export function updateTask(taskId, patch = {}) {
   const task = getTask(taskId);
   if (!task) throw new Error('任务不存在');
-  if (task.status === 'running') throw new Error('任务正在执行，先停止再修改');
+  const patchKeys = Object.keys(patch).filter((k) => patch[k] !== undefined);
+  const onlyPriority = patchKeys.length > 0 && patchKeys.every((k) => k === 'priority' || k === 'sort_order');
+  if (task.status === 'running' && !onlyPriority) throw new Error('任务正在执行，先停止再修改');
   const fields = {};
   if (patch.title !== undefined) fields.title = String(patch.title).slice(0, 120);
   if (patch.prompt !== undefined) fields.prompt = String(patch.prompt);
@@ -1105,27 +1285,115 @@ export function updateTask(taskId, patch = {}) {
     if (!isWorker(patch.worker)) throw new Error('未知的 Worker');
     fields.worker = patch.worker;
   }
-  if (patch.priority !== undefined) fields.priority = Math.min(5, Math.max(1, Number(patch.priority) || 2));
+  if (patch.priority !== undefined) {
+    const nextPriority = Math.min(5, Math.max(1, Math.round(Number(patch.priority)) || 2));
+    fields.priority = nextPriority;
+    if (patch.sort_order === undefined && nextPriority !== task.priority) {
+      fields.sort_order = null;
+    }
+  }
+  if (patch.sort_order !== undefined) {
+    fields.sort_order = patch.sort_order === null ? null : Math.round(Number(patch.sort_order));
+  }
   if (patch.cwd !== undefined) fields.cwd = String(patch.cwd);
+  const canSetOutcome = ['done', 'failed', 'cancelled', 'held'].includes(task.status);
   if (patch.outcome !== undefined) {
     const value = patch.outcome === null || patch.outcome === '' ? null : String(patch.outcome);
     if (value && !TASK_OUTCOMES.includes(value)) throw Object.assign(new Error('不认识的结论'), { statusCode: 400 });
-    if (!['done', 'failed', 'cancelled'].includes(task.status)) {
-      throw Object.assign(new Error('任务还没结束，等这轮跑完再标记结论'), { statusCode: 409 });
+    if (!canSetOutcome) {
+      throw Object.assign(new Error('任务还在进行中，先停止或等这轮跑完再标记结论'), { statusCode: 409 });
     }
     fields.outcome = value;
+    if (value === 'completed') {
+      fields.archived = 1;
+      fields.archived_at = now();
+      if (!task.finished_at) fields.finished_at = now();
+    } else if (task.archived) {
+      fields.archived = 0;
+      fields.archived_at = null;
+    }
+  }
+  if (patch.archived !== undefined) {
+    const wantArchived = Boolean(patch.archived);
+    if (wantArchived) {
+      if (!canSetOutcome) {
+        throw Object.assign(new Error('任务还在进行中，不能归档'), { statusCode: 409 });
+      }
+      fields.archived = 1;
+      fields.archived_at = now();
+      if (fields.outcome === undefined) fields.outcome = 'completed';
+      if (!task.finished_at) fields.finished_at = now();
+    } else {
+      fields.archived = 0;
+      fields.archived_at = null;
+      if (fields.outcome === undefined && task.outcome === 'completed') fields.outcome = null;
+    }
   }
   if (!Object.keys(fields).length) return task;
+  const archiveChanged = fields.archived !== undefined && Boolean(fields.archived) !== Boolean(task.archived);
   db.prepare(`UPDATE tasks SET ${Object.keys(fields).map((key) => `${key} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
     .run(...Object.values(fields), now(), taskId);
-  if (fields.outcome !== undefined) event(taskId, 'task/outcome', { from: task.outcome || null, to: fields.outcome });
+  if (fields.outcome !== undefined) {
+    event(taskId, 'task/outcome', {
+      from: task.outcome || null,
+      to: fields.outcome,
+      ...(fields.archived === 1 ? { archived: true } : {})
+    });
+  }
+  if (archiveChanged) {
+    event(taskId, fields.archived ? 'task/archived' : 'task/unarchived', { by: 'user', from: task.status });
+  }
+  const from = {};
+  const to = {};
+  if (fields.worker && fields.worker !== task.worker) { from.worker = task.worker; to.worker = fields.worker; }
+  if (fields.priority !== undefined && fields.priority !== task.priority) { from.priority = task.priority; to.priority = fields.priority; }
   event(taskId, 'task/edited', {
     fields: Object.keys(fields),
-    ...(fields.worker && fields.worker !== task.worker ? { from: { worker: task.worker }, to: { worker: fields.worker } } : {})
+    ...(Object.keys(from).length ? { from, to } : {})
   });
   const updated = getTask(taskId);
   emitTask(updated);
+  if (archiveChanged) {
+    bus.emit(updated.archived ? 'task/archived' : 'task/unarchived', { task: updated });
+    bus.emit('stats/updated', stats());
+  }
   return updated;
+}
+
+/**
+ * 拖拽调整任务顺序与优先级：按前端排好的 ids 依次写 sort_order（不改 updated_at，保留原本的时间显示）；
+ * 若传入 movedId 和 priority，同时更新该任务的优先级并记一条时间线事件。
+ */
+export function reorderTasks(ids = [], { movedId = null, priority = null } = {}) {
+  const unique = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id || '').trim()).filter(Boolean))];
+  if (!unique.length && !movedId) throw Object.assign(new Error('请传入要排序的任务列表（ids）'), { statusCode: 400 });
+  const nextPriority = priority !== null && priority !== undefined
+    ? Math.min(5, Math.max(1, Math.round(Number(priority)) || 2))
+    : null;
+  const touched = [];
+  transaction(() => {
+    const updateOrder = db.prepare('UPDATE tasks SET sort_order = ? WHERE id = ?');
+    for (let i = 0; i < unique.length; i += 1) {
+      const id = unique[i];
+      const changed = updateOrder.run((i + 1) * 10, id).changes;
+      if (changed) touched.push(id);
+    }
+    if (movedId && nextPriority !== null) {
+      const current = db.prepare('SELECT id, priority FROM tasks WHERE id = ?').get(movedId);
+      if (current && current.priority !== nextPriority) {
+        db.prepare('UPDATE tasks SET priority = ? WHERE id = ?').run(nextPriority, movedId);
+        event(movedId, 'task/edited', {
+          fields: ['priority'],
+          from: { priority: current.priority },
+          to: { priority: nextPriority }
+        });
+        if (!touched.includes(movedId)) touched.push(movedId);
+      }
+    }
+  });
+  const tasks = touched.map((id) => getTask(id)).filter(Boolean);
+  if (tasks.length) bus.emit('tasks/reordered', { tasks });
+  return tasks;
 }
 
 export function retryTask(taskId) {
@@ -1146,6 +1414,8 @@ export function retryTask(taskId) {
       error: null,
       result: null,
       outcome: null,
+      archived: 0,
+      archived_at: null,
       progress: '重新排队…',
       started_at: null,
       finished_at: null,
@@ -1156,6 +1426,87 @@ export function retryTask(taskId) {
   });
   emitTask(getTask(taskId));
   pump();
+  bus.emit('stats/updated', stats());
+  return getTask(taskId);
+}
+
+/**
+ * 手动调度开启单个任务：即使调度已暂停（queuePaused），也能手动启动指定任务。
+ * 不会恢复自动调度，其他排队的任务仍保持等待。
+ * 支持 queued（直接开始）、held（解除只跟踪并开始）、done/failed/cancelled（重新执行并立即开始）。
+ */
+export function startTask(taskId, { by = 'user' } = {}) {
+  if (stopping) throw Object.assign(new Error('服务正在退出，无法开启任务'), { statusCode: 409 });
+  const task = getTask(taskId);
+  if (!task) throw notFound();
+  if (task.status === 'running') throw Object.assign(new Error('任务已经在执行中'), { statusCode: 409 });
+  if (task.status === 'waiting_approval') throw Object.assign(new Error('任务正在等你拍板，先处理审批再继续'), { statusCode: 409 });
+
+  const settings = getSettings();
+  const limit = Math.max(1, Math.min(4, settings.concurrency || 2));
+  if (running.size >= limit) {
+    throw Object.assign(new Error(`当前已有 ${running.size} 个任务在执行（上限 ${limit} 个），先等一个结束或停止后再手动开启`), { statusCode: 409 });
+  }
+  let workerRunning = 0;
+  for (const item of running.values()) {
+    if (item.worker === task.worker) workerRunning += 1;
+  }
+  const workerCap = workerLimits(task.worker).concurrency;
+  if (workerRunning >= workerCap) {
+    throw Object.assign(new Error(`「${workerLabelOf(task.worker)}」正在执行 ${workerRunning} 个任务（并发上限 ${workerCap}），等它空出来再手动开启`), { statusCode: 409 });
+  }
+
+  if (task.status === 'held') {
+    transaction(() => {
+      setStatus(taskId, {
+        status: 'queued',
+        attempts: 0,
+        hops: 0,
+        recoveries: 0,
+        error: null,
+        outcome: null,
+        archived: 0,
+        archived_at: null,
+        progress: '手动开启，准备执行…',
+        started_at: null,
+        finished_at: null
+      });
+      event(taskId, 'task/released', { by, manual: true });
+    });
+  } else if (['done', 'failed', 'cancelled'].includes(task.status)) {
+    transaction(() => {
+      if (task.approval_id) {
+        db.prepare("UPDATE approvals SET status = 'expired', resolved_at = ? WHERE id = ? AND status = 'pending'")
+          .run(now(), task.approval_id);
+      }
+      setStatus(taskId, {
+        status: 'queued',
+        attempts: 0,
+        hops: 0,
+        recoveries: 0,
+        approval_id: null,
+        error: null,
+        result: null,
+        outcome: null,
+        archived: 0,
+        archived_at: null,
+        progress: '手动开启，准备执行…',
+        started_at: null,
+        finished_at: null,
+        resume_payload: JSON.stringify(task.resume_payload?.followup ? { followup: task.resume_payload.followup } : {})
+      });
+      event(taskId, 'task/retried', { by, manual: true });
+    });
+  }
+
+  const changed = db.prepare(
+    "UPDATE tasks SET status = 'running', archived = 0, archived_at = NULL, updated_at = ? WHERE id = ? AND status = 'queued'"
+  ).run(now(), taskId).changes;
+  if (!changed) {
+    throw Object.assign(new Error('任务状态已变化，请刷新后再试'), { statusCode: 409 });
+  }
+  const fresh = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
+  execute(rowTask(fresh), { manual: true, by });
   bus.emit('stats/updated', stats());
   return getTask(taskId);
 }
@@ -1180,7 +1531,14 @@ export function holdTask(taskId, { by = 'user' } = {}) {
       db.prepare("UPDATE approvals SET status = 'expired', resolved_at = ? WHERE id = ? AND status = 'pending'")
         .run(now(), task.approval_id);
     }
-    setStatus(taskId, { status: 'held', approval_id: null, progress: null });
+    setStatus(taskId, {
+      status: 'held',
+      approval_id: null,
+      progress: null,
+      archived: 0,
+      archived_at: null,
+      ...(task.outcome === 'completed' ? { outcome: null } : {})
+    });
     event(taskId, 'task/held', { from: task.status, by });
   });
   const updated = getTask(taskId);
@@ -1224,6 +1582,8 @@ export function releaseTask(taskId, { by = 'user' } = {}) {
       recoveries: 0,
       error: null,
       outcome: null,
+      archived: 0,
+      archived_at: null,
       progress: '开始执行，排队中…',
       started_at: null,
       finished_at: null
@@ -1320,6 +1680,8 @@ export function continueTask(taskId, text, { by = 'user', worker = null } = {}) 
       approval_id: null,
       error: null,
       outcome: null,
+      archived: 0,
+      archived_at: null,
       progress: next ? `按你说的改用「${workerLabelOf(next)}」，准备接着做…` : '收到，接着做…',
       started_at: null,
       finished_at: null,

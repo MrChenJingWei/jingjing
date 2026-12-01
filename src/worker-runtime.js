@@ -257,14 +257,11 @@ export const TASK_OUTCOMES = ['completed', 'proposed', 'delivered', 'partial', '
 
 export const OUTCOME_GUIDE = [
   '做完这一轮后，如果还有要主人定的事——方案等确认、列了几个可选的下一步、只做完一部分、卡在外部条件上——',
-  '在最后单独输出一行 [[OUTCOME]] proposed（方案或下一步等主人确认）、partial（只做完一部分）或 blocked（卡住了，等主人决定）；',
-  '事情已经完全做完、不需要主人再做什么，输出 [[OUTCOME]] completed。这一行只放标记，不要加别的字。'
+  '在最后单独输出一行 [[OUTCOME]] proposed（方案或下一步等主人确认）、partial（只做完一部分）或 blocked（卡住了，等主人决定）。',
+  '这一行只放标记，不要加别的字；不要输出 completed（最终完成由主人手动确认并归档）。'
 ].join('\n');
 
 const OUTCOME_LINE = /^[ \t]*\[\[OUTCOME\]\][ \t]*([a-z_]+)[ \t]*$/gm;
-// 结果里还有「待联调 / 待确认 / 待验证…」这种没收口的段落时，即使 Agent 自报 completed 也不算做完。
-// 只看 Markdown 小标题或独立成段的那一行；写「无 / 不 / 已」的不算开放项。
-const OPEN_ITEM_SECTION = /(?:^|\n)[ \t]*(?:\*\*)?待(?:联调|确认|验证|复测|补充|后端)(?:\*\*)?[ \t]*[：:][ \t]*(?!无|不|已)/;
 
 /** 认出输出里的 [[OUTCOME]] 标记：返回 { outcome, text（去掉标记行） }；没有或不认识的结论返回 null。 */
 export function extractOutcome(text) {
@@ -276,15 +273,16 @@ export function extractOutcome(text) {
   return { outcome: TASK_OUTCOMES.includes(outcome) ? outcome : null, text: cleaned };
 }
 
-/** done 的结果：结果对象里的 outcome 优先，其次是输出里的标记；标记行总是从给主人看的结果里去掉。 */
+/**
+ * done 的结果：结果对象里的 outcome 优先，其次是输出里的标记；标记行总是从给主人看的结果里去掉。
+ * 静静做完只能进入「本轮已结束」（或 proposed/partial/blocked 等需要主人处理的中间结论），
+ * 绝不替主人把任务标成 completed（归档）——最终「已完成」只能由主人手动选择。
+ */
 export function withOutcome(result) {
   if (!result || result.status !== 'done') return result;
   const parsed = extractOutcome(result.summary);
   const declared = TASK_OUTCOMES.includes(result.outcome) ? result.outcome : parsed?.outcome || null;
-  const text = parsed ? parsed.text : String(result.summary || '');
-  // Agent 常把「代码写完、但还要联调 / 等接口确认」说成 completed；这种不算这一轮收口，
-  // 不替主人确认完成，结论留空让任务页显示「本轮结束（未确认完成）」。
-  const settled = declared === 'completed' && OPEN_ITEM_SECTION.test(text) ? null : declared;
+  const settled = declared === 'completed' ? null : declared;
   const { outcome: _drop, ...rest } = result;
   return { ...rest, ...(parsed ? { summary: parsed.text } : {}), ...(settled ? { outcome: settled } : {}) };
 }

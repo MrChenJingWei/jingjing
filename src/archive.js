@@ -74,7 +74,8 @@ export function collect({ days } = {}) {
   const cutoff = new Date(Date.now() - afterDays * DAY_MS).toISOString();
   const tasks = db.prepare(`
     SELECT * FROM tasks
-    WHERE status IN ('done', 'failed', 'cancelled') AND COALESCE(finished_at, updated_at) < ?
+    WHERE (status IN ('done', 'failed', 'cancelled') OR COALESCE(archived, 0) = 1)
+      AND COALESCE(archived_at, finished_at, updated_at) < ?
   `).all(cutoff);
   const ids = tasks.map((t) => t.id);
   const tables = { tasks };
@@ -84,7 +85,7 @@ export function collect({ days } = {}) {
     SELECT * FROM messages
     WHERE created_at < ?
       AND (task_id IS NULL OR task_id NOT IN (
-        SELECT id FROM tasks WHERE NOT (status IN ('done', 'failed', 'cancelled') AND COALESCE(finished_at, updated_at) < ?)
+        SELECT id FROM tasks WHERE NOT ((status IN ('done', 'failed', 'cancelled') OR COALESCE(archived, 0) = 1) AND COALESCE(archived_at, finished_at, updated_at) < ?)
       ))
   `).all(cutoff, cutoff);
   const counts = Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows.length]));

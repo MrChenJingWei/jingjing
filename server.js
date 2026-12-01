@@ -389,11 +389,15 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === 'GET' && pathname === '/api/tasks') {
+      const archivedParam = url.searchParams.get('archived');
+      const archived = archivedParam === '1' || archivedParam === 'true' ? true : archivedParam === 'all' ? 'all' : false;
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 100));
       return json(res, 200, {
         tasks: scheduler.listTasks({
-          limit: 100,
+          limit,
           status: url.searchParams.get('status') || undefined,
-          q: url.searchParams.get('q') || ''
+          q: url.searchParams.get('q') || '',
+          archived
         }),
         stats: scheduler.stats()
       });
@@ -418,6 +422,17 @@ async function handleRequest(req, res) {
     if (req.method === 'POST' && pathname === '/api/tasks/hold-queued') {
       const count = scheduler.holdQueued({ by: 'web' });
       return json(res, 200, { count, stats: scheduler.stats() });
+    }
+
+    // 拖拽调整任务顺序与优先级：写回 sort_order（以及拖动的任务的 priority）。
+    if (req.method === 'PUT' && pathname === '/api/tasks/order') {
+      const body = await readBody(req);
+      if (!Array.isArray(body.ids)) return json(res, 400, { error: '请传入任务顺序列表（ids）' });
+      const tasks = scheduler.reorderTasks(body.ids, {
+        movedId: body.movedId || null,
+        priority: body.priority ?? null
+      });
+      return json(res, 200, { tasks });
     }
 
     // ---------------------------- 任务归类（docs/architecture/external.md） ----------------------------
@@ -519,12 +534,12 @@ async function handleRequest(req, res) {
       }
     }
 
-    const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(approve|cancel|retry|learn|reply|continue|hold|release|permissions))?$/);
+    const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(approve|cancel|retry|learn|reply|continue|hold|release|start|permissions))?$/);
     if (taskMatch) {
       const [, id, action] = taskMatch;
       if (req.method === 'PATCH' && !action) {
         const body = await readBody(req);
-        return json(res, 200, { task: scheduler.updateTask(id, body) });
+        return json(res, 200, { task: scheduler.updateTask(id, body), stats: scheduler.stats() });
       }
       if (req.method === 'PUT' && action === 'permissions') {
         const body = await readBody(req);
@@ -547,6 +562,7 @@ async function handleRequest(req, res) {
           permissions: scheduler.taskPermissions(id),
           approval,
           runs: scheduler.taskRuns(id),
+          rounds: scheduler.taskRounds(id),
           links: scheduler.taskLinks(id)
         });
       }
@@ -577,6 +593,10 @@ async function handleRequest(req, res) {
       }
       if (req.method === 'POST' && action === 'release') {
         return json(res, 200, { task: scheduler.releaseTask(id, { by: 'web' }), stats: scheduler.stats() });
+      }
+      // 手动调度开启单个任务：即使调度已暂停也能立即执行这一个任务。
+      if (req.method === 'POST' && action === 'start') {
+        return json(res, 200, { task: scheduler.startTask(id, { by: 'web' }), stats: scheduler.stats() });
       }
       if (req.method === 'POST' && action === 'learn') {
         const result = await router.proposeWorkflow(id, { force: true });

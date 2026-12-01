@@ -291,6 +291,12 @@ ensureColumn('tasks', 'recoveries', 'INTEGER');
 ensureColumn('tasks', 'options', 'TEXT');
 // outcome：任务结论，和 status（这轮运行的生命周期）分开。done 只代表跑完了，不代表事情做完了。
 ensureColumn('tasks', 'outcome', 'TEXT');
+// archived：用户把任务切到「已完成」时归档，不再在任务列表展示，仍保留在库里可查可恢复。
+ensureColumn('tasks', 'archived', 'INTEGER');
+ensureColumn('tasks', 'archived_at', 'TEXT');
+// sort_order：手动拖拽排序的位置（同一优先级内越小越靠前）；未手动排过的为 NULL，按时间排。
+ensureColumn('tasks', 'sort_order', 'INTEGER');
+db.exec('UPDATE tasks SET archived = 0 WHERE archived IS NULL');
 ensureColumn('approvals', 'kind', 'TEXT');
 // reply_to：来源插件给的「发回哪里」（插件自己认识的地址，比如企微的会话 ID）；有它，任务结果才能发回原会话。
 ensureColumn('tasks', 'reply_to', 'TEXT');
@@ -467,6 +473,10 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at);
 `);
+// 每轮执行独立保存完整结果、本轮触发说明（如「接着说」/ 拍板 / 重跑）和结论，任务详情可回看任意一轮。
+ensureColumn('task_runs', 'result', 'TEXT');
+ensureColumn('task_runs', 'prompt_note', 'TEXT');
+ensureColumn('task_runs', 'outcome', 'TEXT');
 
 // 静静的心智（src/mind.js / affect.js / people.js）：
 // - 记忆按艾宾浩斯遗忘曲线衰减：stability 是「记忆稳定度」（天），越大忘得越慢；每次被想起会变大。
@@ -671,7 +681,7 @@ export function saveSettings(patch) {
 
 export function rowTask(row) {
   if (!row) return null;
-  return { ...row, resume_payload: parse(row.resume_payload), reply_to: parse(row.reply_to) };
+  return { ...row, archived: Boolean(row.archived), resume_payload: parse(row.resume_payload), reply_to: parse(row.reply_to) };
 }
 
 export function rowApproval(row) {

@@ -189,6 +189,7 @@ export function dueLinks(at = Date.now()) {
   const rows = db.prepare(`
     SELECT s.* FROM task_sources s JOIN tasks t ON t.id = s.task_id
     WHERE s.tracking = 1
+      AND COALESCE(t.archived, 0) = 0
       AND (t.status NOT IN ('done', 'failed', 'cancelled') OR t.finished_at IS NULL OR t.finished_at >= ?)
     ORDER BY COALESCE(s.synced_at, '') ASC
     LIMIT 500

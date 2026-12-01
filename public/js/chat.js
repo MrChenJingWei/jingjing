@@ -25,6 +25,7 @@ function inlineTaskCard(task) {
       ? `<div class="tcard-body is-error">${esc((task.error || task.result || '').slice(0, 200))}</div>`
       : '';
   const active = ACTIVE_STATUSES.includes(task.status);
+  const canManualStart = task.status === 'queued' && Boolean(state.stats?.paused ?? state.settings?.queuePaused);
   return `
     <div class="tcard ${approval ? 'is-waiting' : ''}" data-task-id="${esc(task.id)}">
       <div class="tcard-head">
@@ -41,6 +42,7 @@ function inlineTaskCard(task) {
       ${active || replyButton(task) ? `
         <div class="tcard-actions">
           <button type="button" class="btn xs" data-action="open-task" data-id="${esc(task.id)}">查看详情</button>
+          ${canManualStart ? `<button type="button" class="btn xs primary" data-action="start-task" data-id="${esc(task.id)}">手动开启</button>` : ''}
           ${replyButton(task, 'xs')}
           ${active ? `<button type="button" class="btn xs danger" data-action="cancel-task" data-id="${esc(task.id)}">停止</button>` : ''}
         </div>` : ''}

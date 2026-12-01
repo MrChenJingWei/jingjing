@@ -139,12 +139,23 @@ $('#archive-search')?.addEventListener('input', (event) => {
     const box = $('#archive-results');
     if (!q) { box.innerHTML = ''; return; }
     try {
-      const data = await api(`/api/admin/archives?q=${encodeURIComponent(q)}`);
-      box.innerHTML = data.results.length ? data.results.map((r) => `
-        <div class="lrow">
-          <div class="lrow-main"><b>${esc(r.task.title)}</b><small>${esc(`${STATUS_LABEL[r.task.status] || r.task.status} · ${r.task.id} · ${r.events.length} 条事件 · ${r.archive}`)}</small></div>
-          <div class="lrow-actions"><button type="button" class="btn xs" data-archive-restore="${esc(r.archive)}" data-task="${esc(r.task.id)}">恢复</button></div>
-        </div>`).join('') : '<p class="note">归档里没有找到。</p>';
+      const [cold, completed] = await Promise.all([
+        api(`/api/admin/archives?q=${encodeURIComponent(q)}`),
+        api(`/api/tasks?archived=1&limit=30&q=${encodeURIComponent(q)}`)
+      ]);
+      const rows = [
+        ...(completed.tasks || []).map((t) => `
+          <div class="lrow">
+            <div class="lrow-main"><b>${esc(t.title)}</b><small>已完成归档 · ${esc(t.id)} · 归档于 ${timeAgo(t.archived_at || t.finished_at || t.updated_at)}</small></div>
+            <div class="lrow-actions"><button type="button" class="btn xs" data-unarchive-task="${esc(t.id)}">恢复</button></div>
+          </div>`),
+        ...(cold.results || []).map((r) => `
+          <div class="lrow">
+            <div class="lrow-main"><b>${esc(r.task.title)}</b><small>${esc(`${STATUS_LABEL[r.task.status] || r.task.status} · ${r.task.id} · ${r.events.length} 条事件 · ${r.archive}`)}</small></div>
+            <div class="lrow-actions"><button type="button" class="btn xs" data-archive-restore="${esc(r.archive)}" data-task="${esc(r.task.id)}">恢复</button></div>
+          </div>`)
+      ];
+      box.innerHTML = rows.length ? rows.join('') : '<p class="note">归档里没有找到。</p>';
     } catch (err) {
       toast(err.message);
     }
@@ -152,6 +163,22 @@ $('#archive-search')?.addEventListener('input', (event) => {
 });
 
 $('#archive-results')?.addEventListener('click', async (event) => {
+  const unarchiveBtn = event.target.closest('[data-unarchive-task]');
+  if (unarchiveBtn) {
+    unarchiveBtn.disabled = true;
+    try {
+      const data = await api(`/api/tasks/${encodeURIComponent(unarchiveBtn.dataset.unarchiveTask)}`, { method: 'PATCH', body: { archived: false } });
+      if (data.task) upsertTask(data.task);
+      if (data.stats) state.stats = { ...state.stats, ...data.stats };
+      changed('tasks', 'stats');
+      unarchiveBtn.closest('.lrow')?.remove();
+      toast(`已恢复任务「${data.task?.title || unarchiveBtn.dataset.unarchiveTask}」，可以在任务页看到。`, 3600);
+    } catch (err) {
+      unarchiveBtn.disabled = false;
+      toast(err.message);
+    }
+    return;
+  }
   const button = event.target.closest('[data-archive-restore]');
   if (!button) return;
   button.disabled = true;

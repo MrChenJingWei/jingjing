@@ -19,23 +19,28 @@ test('withOutcome：结果对象里的 outcome 优先；非法值丢掉；非 do
   assert.equal(withOutcome(failed), failed);
 });
 
-test('completed 但结果里还有待联调 / 待确认的开放段：不记已完成，退回本轮结束', () => {
+test('静静/Worker 做完只能进入本轮已结束：自报 completed 一律退回本轮已结束并去掉标记，其他中间结论保留', () => {
   const open = withOutcome({
     status: 'done',
     summary: '实现完了。\n\n**待联调**：Apifox 里没有接口，等后端确认路径字段。\n\n[[OUTCOME]] completed'
   });
-  assert.equal(open.outcome, undefined, '开放项没收回，不替主人确认完成');
+  assert.equal(open.outcome, undefined, '静静不替主人确认完成');
   assert.doesNotMatch(open.summary, /\[\[OUTCOME\]\]/);
-  assert.match(open.summary, /待联调/, '开放项要留在结果里给主人看');
+  assert.match(open.summary, /待联调/, '内容留在结果里给主人看');
 
-  // 明确写了「无 / 不 / 已」的段落不算开放项。
-  for (const line of ['**待联调**：无。', '**待确认**：不需要。', '**待验证**：已全部验证通过。']) {
-    assert.equal(withOutcome({ status: 'done', summary: `${line}\n[[OUTCOME]] completed` }).outcome, 'completed', line);
+  // 即使没有待联调段或直接传 outcome: completed，也只能落到本轮已结束（由主人手动标已完成并归档）。
+  for (const input of [
+    { status: 'done', summary: '**待联调**：无。\n[[OUTCOME]] completed' },
+    { status: 'done', summary: '已全部完成。\n[[OUTCOME]] completed' },
+    { status: 'done', summary: '已全部完成。', outcome: 'completed' }
+  ]) {
+    const out = withOutcome(input);
+    assert.equal(out.outcome, undefined);
+    assert.doesNotMatch(out.summary, /\[\[OUTCOME\]\]/);
   }
-  // 只在正文里顺口提一句、不是独立段落时不动结论。
-  assert.equal(withOutcome({ status: 'done', summary: '已全部完成，正文里顺带说明以后不用再处理待联调事项。\n[[OUTCOME]] completed' }).outcome, 'completed');
-  // 别的结论不受影响。
+  // 需要主人处理的中间结论（proposed / partial / blocked）照常保留。
   assert.equal(withOutcome({ status: 'done', summary: '**待联调**：接口未确认。\n[[OUTCOME]] partial' }).outcome, 'partial');
+  assert.equal(withOutcome({ status: 'done', summary: '方案待确认。\n[[OUTCOME]] proposed' }).outcome, 'proposed');
 });
 
 test('收尾在等回话：主动提出下一步、留了要定的事都算，不只看问号', () => {

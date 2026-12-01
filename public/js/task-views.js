@@ -28,6 +28,30 @@ export const SOURCE_STATUS_LABEL = {
   unknown: '未知'
 };
 
+export const PRIORITY_LEVELS = [
+  { value: 1, tag: 'P1', label: '紧急', full: 'P1 · 紧急（最高）', tone: 'danger' },
+  { value: 2, tag: 'P2', label: '常规', full: 'P2 · 常规（默认）', tone: 'normal' },
+  { value: 3, tag: 'P3', label: '较低', full: 'P3 · 较低', tone: 'muted' },
+  { value: 4, tag: 'P4', label: '低', full: 'P4 · 低', tone: 'muted' },
+  { value: 5, tag: 'P5', label: '最低', full: 'P5 · 最低', tone: 'faint' }
+];
+
+export function priorityMeta(value) {
+  const n = Math.min(5, Math.max(1, Math.round(Number(value)) || 2));
+  return PRIORITY_LEVELS[n - 1];
+}
+
+/** 优先级高的在前；同一优先级内，手动拖拽排过序的按 sort_order 排在前面。 */
+export function comparePriorityOrder(a, b) {
+  const pa = priorityMeta(a.priority).value;
+  const pb = priorityMeta(b.priority).value;
+  if (pa !== pb) return pa - pb;
+  const sa = a.sort_order == null ? Number.MAX_SAFE_INTEGER : Number(a.sort_order);
+  const sb = b.sort_order == null ? Number.MAX_SAFE_INTEGER : Number(b.sort_order);
+  if (sa !== sb) return sa - sb;
+  return 0;
+}
+
 /** 任务来源：插件 id、对话、手动、自动化。 */
 export function sourceKey(task) {
   const origin = String(task.origin || '');
@@ -46,8 +70,9 @@ export function sourceName(key) {
 }
 
 /*
- * 按状态：按「这件事要你做什么」分四段，从上到下越来越不用操心。
- * 这四段也是列表顶上那四块计数，点一块就只看这一段。
+ * 按状态：按「这件事要你做什么」分五段，从上到下越来越不用操心。
+ * 静静做完只能走进「本轮已结束」，主人选了「已完成」会归档、不再在任务列表展示；
+ * 「停下了」单独分段，不再和「本轮已结束」堆在一起。
  */
 export const SECTIONS = [
   {
@@ -57,7 +82,16 @@ export const SECTIONS = [
   },
   { id: 'doing', label: '在做', tone: 'run', glyph: 'running', test: (t) => ['running', 'queued'].includes(t.status), rank: (t) => (t.status === 'running' ? 0 : 1) },
   { id: 'held', label: '只跟踪', tone: 'muted', glyph: 'held', hint: '不执行，只看来源状态', test: (t) => t.status === 'held', foldAt: 6 },
-  { id: 'finished', label: '已结束', tone: 'ok', glyph: 'done', test: () => true, foldAt: 6, by: (t) => t.finished_at || t.updated_at || t.created_at }
+  {
+    id: 'finished', label: '本轮已结束', tileLabel: '本轮结束', tone: 'ok', glyph: 'done',
+    hint: '确认做完后点状态选「已完成」归档',
+    test: (t) => t.status === 'done', foldAt: 6, by: (t) => t.finished_at || t.updated_at || t.created_at
+  },
+  {
+    id: 'stopped', label: '停下了', tone: 'faint', glyph: 'cancelled',
+    hint: '已中止，可重试或切到「已完成」归档',
+    test: () => true, foldAt: 6, by: (t) => t.finished_at || t.updated_at || t.created_at
+  }
 ];
 
 export function sectionOf(task) {
@@ -67,11 +101,14 @@ export function sectionOf(task) {
 const SECTION_RANK = Object.fromEntries(SECTIONS.map((section, i) => [section.id, i]));
 const stamp = (t) => Date.parse(t.updated_at || t.created_at) || 0;
 
-/** 非「按状态」的分组里，段内也是要你处理的排在前面，其次在做、只跟踪、已结束，同一档按最近排。 */
+/** 非「按状态」的分组里，段内也是要你处理的排在前面，其次在做、只跟踪、本轮已结束、停下了；同档按优先级和手动顺序排。 */
 function byUrgency(a, b) {
   const sa = sectionOf(a);
   const sb = sectionOf(b);
-  return (SECTION_RANK[sa.id] - SECTION_RANK[sb.id]) || ((sa.rank?.(a) ?? 0) - (sb.rank?.(b) ?? 0)) || stamp(b) - stamp(a);
+  return (SECTION_RANK[sa.id] - SECTION_RANK[sb.id])
+    || ((sa.rank?.(a) ?? 0) - (sb.rank?.(b) ?? 0))
+    || comparePriorityOrder(a, b)
+    || stamp(b) - stamp(a);
 }
 
 /** 一段里最急的那张决定这段排第几：有要你处理的段排在前面，其次看数量。 */
@@ -113,9 +150,33 @@ export const DIMENSIONS = [
       return SECTIONS.map((section) => {
         const list = tasks.filter((t) => sectionOf(t) === section);
         const at = (t) => Date.parse(section.by ? section.by(t) : t.updated_at || t.created_at) || 0;
-        list.sort((a, b) => ((section.rank?.(a) ?? 0) - (section.rank?.(b) ?? 0)) || at(b) - at(a));
+        list.sort((a, b) => {
+          const rankDiff = (section.rank?.(a) ?? 0) - (section.rank?.(b) ?? 0);
+          if (rankDiff) return rankDiff;
+          const prioDiff = comparePriorityOrder(a, b);
+          if (prioDiff) return prioDiff;
+          // 排队中与调度器 pump() 一致：同优先级按创建时间先到先做。
+          if (a.status === 'queued' && b.status === 'queued') {
+            return (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0);
+          }
+          return at(b) - at(a);
+        });
         return { key: section.id, label: section.label, tone: section.tone, glyph: section.glyph, hint: section.hint, foldAt: section.foldAt, list };
       });
+    }
+  },
+  {
+    id: 'priority', label: '优先级',
+    bucket(tasks) {
+      return PRIORITY_LEVELS.map((p) => ({
+        key: `p${p.value}`,
+        priority: p.value,
+        label: `${p.tag} · ${p.label}`,
+        badge: p.tag,
+        tone: p.tone === 'danger' ? 'warm' : p.tone === 'faint' ? 'faint' : '',
+        hint: p.value === 1 ? '最高，优先调度' : p.value === 5 ? '最低' : '',
+        list: tasks.filter((t) => priorityMeta(t.priority).value === p.value).sort(byUrgency)
+      }));
     }
   },
   {
@@ -187,6 +248,7 @@ export function dimension(id) {
 /** 「只看这一组」：当前分组方式下，这张卡属于哪一组。 */
 export function groupKeyOf(by, task) {
   if (by === 'status') return sectionOf(task).id;
+  if (by === 'priority') return `p${priorityMeta(task.priority).value}`;
   if (by === 'source') return sourceKey(task);
   if (by === 'external') {
     const link = firstLink(task);

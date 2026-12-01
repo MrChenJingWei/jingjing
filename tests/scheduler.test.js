@@ -310,3 +310,231 @@ test('只跟踪任务开始执行：返回 pump 后的实时状态、移出只�
     off();
   }
 });
+
+test('手动调度：暂停调度后可手动开启单个任务，不影响其他排队任务，并遵守并发上限', async () => {
+  const { saveSettings } = await import('../src/db.js');
+  const calls = gatedWorker('gate-manual', { concurrency: 1 });
+  saveSettings({ queuePaused: true });
+  try {
+    const a = scheduler.createTask({ title: '排队 A', prompt: 'a', worker: 'gate-manual' });
+    const b = scheduler.createTask({ title: '排队 B', prompt: 'b', worker: 'gate-manual' });
+    const held = scheduler.createTask({ title: '只跟踪 C', prompt: 'c', worker: 'gate-manual', held: true });
+    assert.equal(status(a.id), 'queued');
+    assert.equal(status(b.id), 'queued');
+    assert.equal(status(held.id), 'held');
+
+    // 手动开启排队中的 A：立刻开始执行，B 保持 queued
+    const started = scheduler.startTask(a.id);
+    assert.equal(started.status, 'running');
+    await waitFor(() => calls.length === 1, 'A 开始执行');
+    assert.equal(calls[0].task.id, a.id);
+    assert.equal(status(b.id), 'queued');
+    assert.ok(scheduler.taskEvents(a.id).some((e) => e.type === 'task/started' && e.data?.manual === true));
+
+    // Worker 并发已满（1）时再手动开启 B：拒绝，B 仍保持 queued
+    assert.throws(() => scheduler.startTask(b.id), /并发上限|执行/);
+    assert.equal(status(b.id), 'queued');
+
+    // A 做完后，调度仍处于暂停状态，B 不会被自动拉起
+    calls[0].release({ status: 'done', summary: 'A 做完了', outcome: 'completed' });
+    await waitFor(() => status(a.id) === 'done', 'A 本轮结束');
+    for (let i = 0; i < 15; i += 1) await tick();
+    assert.equal(calls.length, 1, '暂停调度时不会自动拉起排队中的 B');
+    assert.equal(status(b.id), 'queued');
+    // 静静做完只能走进本轮已结束，即使 Worker 传了 completed 也不会归档
+    assert.equal(scheduler.getTask(a.id).outcome, null);
+    assert.equal(scheduler.getTask(a.id).archived, false);
+
+    // 暂停调度时直接手动开启「只跟踪」任务 C
+    const startedHeld = scheduler.startTask(held.id);
+    assert.equal(startedHeld.status, 'running');
+    await waitFor(() => calls.length === 2, 'C 手动开启执行');
+    assert.equal(calls[1].task.id, held.id);
+    calls[1].release({ status: 'done', summary: 'C 做完了' });
+    await waitFor(() => status(held.id) === 'done', 'C 本轮结束');
+
+    // 暂停调度时直接手动开启已结束的 A（重跑）
+    const restarted = scheduler.startTask(a.id);
+    assert.equal(restarted.status, 'running');
+    await waitFor(() => calls.length === 3, 'A 手动重跑');
+    calls[2].release({ status: 'done', summary: 'A 第二次做完' });
+    await waitFor(() => status(a.id) === 'done', 'A 第二次结束');
+    assert.equal(status(b.id), 'queued', 'B 全程未被自动调度');
+
+    scheduler.cancel(b.id);
+  } finally {
+    saveSettings({ queuePaused: false });
+  }
+});
+
+test('已完成归档：用户选已完成即归档不再展示；停下了与只跟踪也支持切到已完成并可恢复', async () => {
+  fakeWorker('quick-archive', {}, async () => ({ status: 'done', summary: '做好了\n[[OUTCOME]] completed' }));
+  const doneTask = scheduler.createTask({ title: '本轮结束任务', prompt: 'x', worker: 'quick-archive' });
+  await waitFor(() => status(doneTask.id) === 'done', '任务本轮结束');
+  assert.equal(scheduler.getTask(doneTask.id).outcome, null, '静静做完只能走进本轮已结束');
+  assert.equal(scheduler.getTask(doneTask.id).archived, false);
+  assert.ok(scheduler.listTasks({ limit: 200 }).some((t) => t.id === doneTask.id));
+
+  // 用户手动选已完成 -> 归档，不再在任务列表展示
+  const archivedDone = scheduler.updateTask(doneTask.id, { outcome: 'completed' });
+  assert.equal(archivedDone.outcome, 'completed');
+  assert.equal(archivedDone.archived, true);
+  assert.ok(archivedDone.archived_at);
+  assert.ok(!scheduler.listTasks({ limit: 200 }).some((t) => t.id === doneTask.id), '归档后不再在任务列表展示');
+  assert.ok(scheduler.listTasks({ limit: 200, archived: true }).some((t) => t.id === doneTask.id), '在已归档列表可查到');
+
+  // 停下了（cancelled）支持切到已完成并归档
+  const cancelledTask = scheduler.createTask({ title: '停下的任务', prompt: 'x', worker: 'quick-archive', held: true });
+  scheduler.cancel(cancelledTask.id);
+  assert.equal(status(cancelledTask.id), 'cancelled');
+  const archivedCancelled = scheduler.updateTask(cancelledTask.id, { outcome: 'completed' });
+  assert.equal(archivedCancelled.outcome, 'completed');
+  assert.equal(archivedCancelled.archived, true);
+  assert.ok(!scheduler.listTasks({ limit: 200 }).some((t) => t.id === cancelledTask.id));
+
+  // 只跟踪（held）支持切到已完成并归档
+  const heldTask = scheduler.createTask({ title: '只跟踪任务', prompt: 'x', worker: 'quick-archive', held: true });
+  const heldBefore = scheduler.stats().counts.held || 0;
+  const archivedBefore = scheduler.stats().archived || 0;
+  const archivedHeld = scheduler.updateTask(heldTask.id, { outcome: 'completed' });
+  assert.equal(archivedHeld.outcome, 'completed');
+  assert.equal(archivedHeld.archived, true);
+  assert.ok(archivedHeld.finished_at);
+  assert.ok(!scheduler.listTasks({ limit: 200 }).some((t) => t.id === heldTask.id));
+  assert.equal(scheduler.stats().counts.held || 0, heldBefore - 1, '归档后不再计入只跟踪数量');
+  assert.equal(scheduler.stats().archived, archivedBefore + 1);
+
+  // 取消归档：恢复回任务列表并回到原状态（held / cancelled / done）
+  const restoredHeld = scheduler.updateTask(heldTask.id, { archived: false });
+  assert.equal(restoredHeld.archived, false);
+  assert.equal(restoredHeld.outcome, null);
+  assert.equal(restoredHeld.status, 'held');
+  assert.ok(scheduler.listTasks({ limit: 200 }).some((t) => t.id === heldTask.id));
+
+  const restoredCancelled = scheduler.updateTask(cancelledTask.id, { archived: false });
+  assert.equal(restoredCancelled.archived, false);
+  assert.equal(restoredCancelled.outcome, null);
+  assert.equal(restoredCancelled.status, 'cancelled');
+  assert.ok(scheduler.listTasks({ limit: 200 }).some((t) => t.id === cancelledTask.id));
+});
+
+test('优先级调整与拖拽排序：支持直接改优先级和拖拽重排，调度器按调整后的顺序执行', async () => {
+  const { saveSettings } = await import('../src/db.js');
+  const { bus } = await import('../src/events.js');
+  const calls = gatedWorker('gate-prio', { concurrency: 1 });
+  const reorderedEvents = [];
+  const off = bus.on(({ type, payload }) => {
+    if (type === 'tasks/reordered') reorderedEvents.push(payload.tasks);
+  });
+
+  saveSettings({ queuePaused: true });
+  try {
+    const t1 = scheduler.createTask({ title: '任务 1', prompt: '1', worker: 'gate-prio', priority: 2 });
+    const t2 = scheduler.createTask({ title: '任务 2', prompt: '2', worker: 'gate-prio', priority: 2 });
+    const t3 = scheduler.createTask({ title: '任务 3', prompt: '3', worker: 'gate-prio', priority: 3 });
+
+    // 拖拽：把 t3 拖到 t1 前面并升为 P1，顺序变为 [t3, t1, t2]
+    const prevUpdated = scheduler.getTask(t1.id).updated_at;
+    const updated = scheduler.reorderTasks([t3.id, t1.id, t2.id], { movedId: t3.id, priority: 1 });
+    assert.equal(updated.length, 3);
+    assert.equal(scheduler.getTask(t3.id).priority, 1);
+    assert.equal(scheduler.getTask(t3.id).sort_order, 10);
+    assert.equal(scheduler.getTask(t1.id).sort_order, 20);
+    assert.equal(scheduler.getTask(t2.id).sort_order, 30);
+    assert.equal(scheduler.getTask(t1.id).updated_at, prevUpdated, '拖拽重排不污染未改动任务的 updated_at');
+    assert.ok(reorderedEvents.length >= 1, '应推送 tasks/reordered 事件');
+    assert.ok(scheduler.taskEvents(t3.id).some((e) => e.type === 'task/edited' && e.data?.from?.priority === 3 && e.data?.to?.priority === 1));
+
+    // 同优先级内再拖拽：把 t2 拖到 t1 前面（两者都是 P2）
+    scheduler.reorderTasks([t3.id, t2.id, t1.id], { movedId: t2.id, priority: 2 });
+    assert.ok(scheduler.getTask(t2.id).sort_order < scheduler.getTask(t1.id).sort_order);
+
+    // 列表返回顺序也按 priority ASC, sort_order ASC 排列
+    const queuedInList = scheduler.listTasks({ limit: 200 }).filter((t) => [t1.id, t2.id, t3.id].includes(t.id));
+    assert.deepEqual(queuedInList.map((t) => t.id), [t3.id, t2.id, t1.id]);
+
+    // 恢复调度后，pump() 严格按拖拽后的顺序执行：t3 -> t2 -> t1
+    saveSettings({ queuePaused: false });
+    scheduler.kick();
+    await waitFor(() => calls.length === 1, '第 1 个应先跑 t3');
+    assert.equal(calls[0].task.id, t3.id);
+
+    // 执行中的任务也支持只调整优先级（不报错）
+    const raised = scheduler.updateTask(t3.id, { priority: 2 });
+    assert.equal(raised.priority, 2);
+
+    calls[0].release({ status: 'done', summary: 't3 ok' });
+    await waitFor(() => calls.length === 2, '第 2 个应跑 t2');
+    assert.equal(calls[1].task.id, t2.id);
+
+    calls[1].release({ status: 'done', summary: 't2 ok' });
+    await waitFor(() => calls.length === 3, '第 3 个应跑 t1');
+    assert.equal(calls[2].task.id, t1.id);
+
+    calls[2].release({ status: 'done', summary: 't1 ok' });
+    await waitFor(() => status(t1.id) === 'done', '全部结束');
+  } finally {
+    saveSettings({ queuePaused: false });
+    off();
+  }
+});
+
+test('每轮结果保存与查询：多轮接着做、拍板续跑、执行中及老数据回填都能看全每轮结果', async () => {
+  const { db } = await import('../src/db.js');
+  const calls = gatedWorker('gate-rounds');
+  const task = scheduler.createTask({ title: '多轮任务', prompt: '先出方案', worker: 'gate-rounds' });
+
+  // 第 1 轮：产出超过 2500 字的完整方案（验证不被 2000 字截断），并停在待确认方案
+  await waitFor(() => calls.length === 1, '第 1 轮开始');
+  const round1Text = `第 1 轮完整方案：\n${'方案细节。'.repeat(600)}`;
+  calls[0].release({ status: 'done', summary: round1Text, outcome: 'proposed' });
+  await waitFor(() => status(task.id) === 'done', '第 1 轮结束');
+
+  // 第 2 轮：主人接着做，Worker 问拍板并附带中间分析
+  scheduler.continueTask(task.id, '按方案一实现并补测试');
+  await waitFor(() => calls.length === 2, '第 2 轮开始');
+  // 第 2 轮执行中时，第 1 轮结果仍完整可见，第 2 轮不会误把第 1 轮结果贴过来
+  const midRounds = scheduler.taskRounds(task.id);
+  assert.equal(midRounds.length, 2);
+  assert.equal(midRounds[0].result, round1Text);
+  assert.equal(midRounds[0].outcome, 'proposed');
+  assert.equal(midRounds[1].status, 'running');
+  assert.equal(midRounds[1].note, '追问：按方案一实现并补测试');
+  assert.equal(midRounds[1].result, '');
+
+  calls[1].release({
+    status: 'needs_approval',
+    summary: '第 2 轮初步排查：发现两种测试方案。',
+    approval: { question: '用哪种方案？', options: ['方案 A', '方案 B'] }
+  });
+  await waitFor(() => status(task.id) === 'waiting_approval', '第 2 轮等拍板');
+
+  // 第 3 轮：主人拍板后继续完成
+  const approvalId = scheduler.getTask(task.id).approval_id;
+  scheduler.approve(approvalId, 0);
+  await waitFor(() => calls.length === 3, '第 3 轮开始');
+  calls[2].release({ status: 'done', summary: '第 3 轮结果：已按方案 A 写完代码并跑通测试。' });
+  await waitFor(() => status(task.id) === 'done', '第 3 轮结束');
+
+  const allRounds = scheduler.taskRounds(task.id);
+  assert.equal(allRounds.length, 3);
+  assert.equal(allRounds[0].index, 1);
+  assert.equal(allRounds[0].result, round1Text);
+  assert.equal(allRounds[1].index, 2);
+  assert.equal(allRounds[1].status, 'waiting_approval');
+  assert.equal(allRounds[1].note, '追问：按方案一实现并补测试');
+  assert.equal(allRounds[1].result, '第 2 轮初步排查：发现两种测试方案。');
+  assert.equal(allRounds[2].index, 3);
+  assert.equal(allRounds[2].status, 'done');
+  assert.equal(allRounds[2].note, '拍板：方案 A');
+  assert.equal(allRounds[2].result, '第 3 轮结果：已按方案 A 写完代码并跑通测试。');
+
+  // 模拟升级前的老数据（task_runs.result / prompt_note 为空）：应能从事件和 transcript 自动回填
+  db.prepare('UPDATE task_runs SET result = NULL, prompt_note = NULL WHERE task_id = ?').run(task.id);
+  const legacyRounds = scheduler.taskRounds(task.id);
+  assert.equal(legacyRounds.length, 3);
+  assert.match(legacyRounds[0].result, /第 1 轮完整方案/);
+  assert.equal(legacyRounds[1].note, '追问：按方案一实现并补测试');
+  assert.equal(legacyRounds[2].note, '拍板：方案 A');
+  assert.equal(legacyRounds[2].result, '第 3 轮结果：已按方案 A 写完代码并跑通测试。');
+});

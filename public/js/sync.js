@@ -99,9 +99,22 @@ export function connectEvents() {
   });
 
   on('task/updated', ({ task }) => {
+    if (task?.archived) {
+      if (state.tasks.some((t) => t.id === task.id) || state.selectedTaskId === task.id) removeTask(task.id);
+      if (state.drawerTaskId === task.id) refreshTaskDetail(task.id);
+      return;
+    }
     upsertTask(task);
     changed('tasks');
     refreshTaskDetail(task.id);
+  });
+
+  on('tasks/reordered', ({ tasks }) => {
+    if (!Array.isArray(tasks) || !tasks.length) return;
+    for (const task of tasks) upsertTask(task);
+    changed('tasks');
+    if (state.selectedTaskId && tasks.some((t) => t.id === state.selectedTaskId)) refreshTaskDetail(state.selectedTaskId);
+    if (state.drawerTaskId && tasks.some((t) => t.id === state.drawerTaskId)) refreshTaskDetail(state.drawerTaskId);
   });
 
   on('task/progress', ({ taskId, message }) => {

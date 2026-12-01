@@ -38,6 +38,9 @@ export const EVENT_LABEL = {
   'task/retried': '重新排队',
   'task/held': '转为只跟踪',
   'task/released': '开始执行',
+  'task/outcome': '标记结论',
+  'task/archived': '已归档',
+  'task/unarchived': '取消归档',
   'workflow/proposed': '总结成工作流程',
   'task/merged': '合并了新事件',
   'workflow/skipped': '没有总结流程',
@@ -459,6 +462,14 @@ export function workflowById(id) {
 export function upsertTask(task) {
   if (!task) return false;
   const index = state.tasks.findIndex((t) => t.id === task.id);
+  // 已归档的任务不再出现在活跃任务列表里。
+  if (task.archived) {
+    if (index >= 0) {
+      state.tasks.splice(index, 1);
+      return true;
+    }
+    return false;
+  }
   if (index >= 0) {
     const prev = state.tasks[index];
     // 忽略更旧的快照：比如 SSE 已经推了 running/done，接口响应稍晚才回来。
