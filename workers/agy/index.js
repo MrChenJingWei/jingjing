@@ -27,6 +27,112 @@ export function detect(config, { which } = {}) {
   return { available: Boolean(bin), detail: bin || '没有找到 agy 命令（Antigravity CLI）' };
 }
 
+/* ----------------------------- 模型与用量查询 ----------------------------- */
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
+
+/** 解析 `agy models` 输出：每行「<id>  <显示名>」，兼容行首 spinner 覆盖（\r）与 ANSI 转义。 */
+export function parseModelsOutput(stdout = '') {
+  const models = [];
+  const seen = new Set();
+  for (const rawLine of String(stdout || '').split('\n')) {
+    const cleaned = rawLine.replace(ANSI_RE, '').split('\r').pop().trim();
+    if (!cleaned || /^fetching\b/i.test(cleaned)) continue;
+    const match = cleaned.match(/^([a-z0-9][a-z0-9._-]{1,80})(?:\s+(.+))?$/i);
+    if (!match) continue;
+    const id = match[1].trim();
+    const label = String(match[2] || '').trim() || id;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const hasEffortSuffix = EFFORT_SUFFIX_RE.test(id);
+    models.push({
+      id,
+      label,
+      hasEffortSuffix,
+      efforts: hasEffortSuffix ? [] : ['low', 'medium', 'high', 'xhigh', 'max']
+    });
+  }
+  return models;
+}
+
+/** 获取当前 agy 账号真实可用的模型列表。 */
+export async function listModels(config, ctx = {}) {
+  const bin = ctx.which?.('agy');
+  if (!bin) throw new Error('没有找到 agy 命令');
+  const res = await ctx.exec(bin, ['models'], { timeoutMs: 20000 });
+  const models = parseModelsOutput(res.stdout);
+  if (!models.length) {
+    const tail = String(res.stderr || res.stdout || '').replace(ANSI_RE, '').trim().slice(-240);
+    throw new Error(tail || 'agy models 没有返回可用模型（请确认已在终端完成 agy 登录）');
+  }
+  return {
+    models,
+    current: String(config?.model || '').trim(),
+    source: 'agy models'
+  };
+}
+
+function normalizeResetTime(raw) {
+  const text = String(raw || '').trim();
+  if (!text || text.startsWith('1970-01-01')) return null;
+  const ts = Date.parse(text);
+  return Number.isFinite(ts) && ts > 0 ? new Date(ts).toISOString() : null;
+}
+
+function windowLabel(bucket) {
+  const w = String(bucket?.window || '').toLowerCase();
+  if (w === '5h' || /five\s*hour/i.test(bucket?.name || '')) return '5小时';
+  if (w === 'weekly' || /week/i.test(bucket?.name || '')) return '周限额';
+  return String(bucket?.name || bucket?.id || '限额');
+}
+
+/** 解析 `agy -p "/usage" --output-format json` 的结构化配额输出。 */
+export function parseUsageOutput(stdout = '') {
+  const envelope = parseEnvelope(stdout);
+  const data = envelope?.command?.data;
+  if (!data || !Array.isArray(data.groups)) return null;
+  const windows = [];
+  for (const group of data.groups) {
+    const groupName = String(group?.name || '').trim();
+    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+      const frac = Number(bucket?.remaining_fraction);
+      const remainingPct = Number.isFinite(frac) ? Math.max(0, Math.min(100, Math.round(frac * 100))) : null;
+      windows.push({
+        id: String(bucket?.id || ''),
+        group: groupName,
+        label: windowLabel(bucket),
+        remainingPct,
+        usedPct: remainingPct === null ? null : 100 - remainingPct,
+        resetsAt: normalizeResetTime(bucket?.reset_time),
+        description: String(bucket?.description || '').trim()
+      });
+    }
+  }
+  return {
+    plan: 'Antigravity',
+    windows,
+    note: String(data.description || '').trim()
+  };
+}
+
+/** 零 token 消耗查询 agy 实时模型配额（5 小时 / 周窗口）。 */
+export async function getUsage(config, ctx = {}) {
+  const bin = ctx.which?.('agy');
+  if (!bin) throw new Error('没有找到 agy 命令');
+  const res = await ctx.exec(bin, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '15s'], { timeoutMs: 25000 });
+  const parsed = parseUsageOutput(res.stdout);
+  if (!parsed) {
+    const tail = String(res.stderr || res.stdout || '').replace(ANSI_RE, '').trim().slice(-240);
+    throw new Error(tail || '未能读取 agy 配额信息');
+  }
+  return {
+    ...parsed,
+    stats: ctx.localStats || null,
+    updatedAt: Date.now()
+  };
+}
+
 /* -------------------------------- 指令 -------------------------------- */
 
 /** 只读权限时补一句：plan 模式下不说清楚，它会把结论写成计划文档让主人点「继续」。
@@ -288,10 +394,14 @@ export async function execute(task, ctx) {
       };
     }
     // 额度、模型名写错这类马上重试也没用；编码任务本来也不自动重试。
+    const errText = String(envelope.error || text || '').slice(-800);
+    if (/quota|rate.?limit|usage.?limit|exhausted|too many requests|429/i.test(errText)) {
+      ctx.reportUsage?.({ rateLimited: true, limitMessage: errText.slice(-240), updatedAt: Date.now() });
+    }
     return {
       status: 'failed',
       retryable: false,
-      summary: `Antigravity 执行出错（${status || 'ERROR'}）。\n${String(envelope.error || text || '').slice(-800)}`,
+      summary: `Antigravity 执行出错（${status || 'ERROR'}）。\n${errText}`,
       sessionId,
       tokens
     };

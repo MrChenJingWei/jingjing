@@ -13,7 +13,7 @@ import * as people from './src/people.js';
 import * as scheduler from './src/scheduler.js';
 import * as router from './src/router.js';
 import * as channels from './src/channels.js';
-import { availability, testWorker, saveWorkerConfig, moveWorker, reorderWorkers, isShippedWorker, unhideShippedWorkers, loadBuiltinWorkers, defaultWorker } from './src/workers.js';
+import { availability, testWorker, listWorkerModels, getWorkerUsage, clearWorkerCooldown, saveWorkerConfig, moveWorker, reorderWorkers, isShippedWorker, unhideShippedWorkers, loadBuiltinWorkers, defaultWorker } from './src/workers.js';
 import { capabilityCatalog } from './src/capabilities.js';
 import * as workerRules from './src/worker-rules.js';
 import * as workflows from './src/workflows.js';
@@ -903,6 +903,8 @@ async function handleRequest(req, res) {
         settings: {
           provider: getSettings().provider,
           model: getSettings().model,
+          scheduleMode: getSettings().scheduleMode,
+          autoRunP1: Boolean(getSettings().autoRunP1),
           queuePaused: Boolean(getSettings().queuePaused),
           persona: getSettings().persona
         }
@@ -935,11 +937,33 @@ async function handleRequest(req, res) {
 
     if (req.method === 'POST' && pathname === '/api/admin/queue') {
       const body = await readBody(req);
-      const paused = Boolean(body.paused);
-      saveSettings({ queuePaused: paused });
-      if (!paused) scheduler.kick();
-      bus.emit('stats/updated', scheduler.stats());
-      return json(res, 200, { paused, stats: scheduler.stats() });
+      const current = getSettings();
+      const prevMode = current.scheduleMode;
+      const mode = typeof body.mode === 'string' && ['auto', 'collect', 'paused'].includes(body.mode)
+        ? body.mode
+        : ('paused' in body ? (body.paused ? 'collect' : 'auto') : prevMode);
+      const patch = { scheduleMode: mode };
+      if ('autoRunP1' in body) patch.autoRunP1 = Boolean(body.autoRunP1);
+      const updatedSettings = saveSettings(patch);
+      if (mode === 'paused' && prevMode !== 'paused') {
+        await discovery.stopLifecycles({ summary: '调度已全部暂停' });
+        bus.emit('plugins/updated', { plugins: plugins.listPlugins(), errors: plugins.pluginErrors() });
+      } else if (prevMode === 'paused' && mode !== 'paused') {
+        discovery.startLifecycles()
+          .then(() => bus.emit('plugins/updated', { plugins: plugins.listPlugins(), errors: plugins.pluginErrors() }))
+          .catch((err) => console.warn('[plugin] 恢复长连接失败：', err.message));
+        discovery.runAll().catch((err) => console.warn('[discovery] 恢复拉取失败：', err.message));
+      }
+      if (mode === 'auto' || (mode === 'collect' && updatedSettings.autoRunP1)) scheduler.kick();
+      const stats = scheduler.stats();
+      bus.emit('stats/updated', stats);
+      return json(res, 200, {
+        mode,
+        autoRunP1: Boolean(updatedSettings.autoRunP1),
+        paused: mode !== 'auto',
+        sourcesPaused: mode === 'paused',
+        stats
+      });
     }
 
     if (req.method === 'GET' && pathname === '/api/admin/archives') {
@@ -1051,10 +1075,20 @@ async function handleRequest(req, res) {
       return json(res, 200, { workers });
     }
 
-    const workerMatch = pathname.match(/^\/api\/workers\/([^/]+)(?:\/(test|move))?$/);
+    const workerMatch = pathname.match(/^\/api\/workers\/([^/]+)(?:\/(test|move|models|usage))?$/);
     if (workerMatch) {
       const id = decodeURIComponent(workerMatch[1]);
       const action = workerMatch[2];
+      if (req.method === 'GET' && action === 'models') {
+        const refresh = url.searchParams.get('refresh') === '1';
+        const result = await listWorkerModels(id, { refresh });
+        return json(res, 200, result);
+      }
+      if (req.method === 'GET' && action === 'usage') {
+        const refresh = url.searchParams.get('refresh') === '1';
+        const result = await getWorkerUsage(id, { refresh });
+        return json(res, 200, result);
+      }
       if (req.method === 'PUT' && !action) {
         const body = await readBody(req);
         saveWorkerConfig(id, body);
@@ -1064,6 +1098,9 @@ async function handleRequest(req, res) {
       }
       if (req.method === 'POST' && action === 'test') {
         const result = await testWorker(id);
+        if (result.available && clearWorkerCooldown(id)) {
+          bus.emit('workers/updated', { workers: availability() });
+        }
         return json(res, 200, result);
       }
       if (req.method === 'POST' && action === 'move') {

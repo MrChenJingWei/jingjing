@@ -503,6 +503,8 @@ export async function handleMessage(text, { sessionId = MAIN_SESSION, source = '
     const background = worker === 'llm'
       ? { text: '', bundle: null }
       : buildTaskBackground({ query: `${title}\n${clean}`, refs: memoryRefs, settings });
+    const workerPinned = Boolean(namedUsable || matchedRule || flowCandidates.length === 1);
+    const workerCandidates = !namedUsable && flowCandidates.length > 1 ? flowCandidates.map((w) => w.id) : null;
     task = scheduler.createTask({
       title,
       prompt: buildChatTaskPrompt({ clean, brief: decision.brief, history }) + background.text + workflows.promptSection(workflow),
@@ -513,7 +515,12 @@ export async function handleMessage(text, { sessionId = MAIN_SESSION, source = '
       source,
       priority: 2,
       workflowId: workflow?.id || null,
-      workflowName: workflow?.name || ''
+      workflowName: workflow?.name || '',
+      options: {
+        workerPinned,
+        ...(workerCandidates ? { workerCandidates } : {}),
+        ...(capabilityIds?.length ? { requiredCapabilities: capabilityIds } : {})
+      }
     });
     const injection = injectionPayload(background.bundle, 'chat');
     if (injection) event(task.id, 'memory/injected', injection);
@@ -756,7 +763,7 @@ const ruleWarnings = new Map(); // rule id -> 日期
 
 export async function proactiveScan() {
   const settings = getSettings();
-  if (!settings.proactive) return { created: 0 };
+  if (!settings.proactive || settings.scheduleMode === 'paused') return { created: 0 };
   const rules = db.prepare('SELECT * FROM rules WHERE enabled = 1').all();
   let created = 0;
   for (const rule of rules) {

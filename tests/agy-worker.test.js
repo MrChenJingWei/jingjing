@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createLineParser, describeStep } from '../workers/agy/stream.js';
-import { detect, execute, promptFor, permissionArgs, toAgyRules, argsFor, collectDenials } from '../workers/agy/index.js';
+import { detect, execute, promptFor, permissionArgs, toAgyRules, argsFor, collectDenials, parseModelsOutput, listModels, parseUsageOutput, getUsage } from '../workers/agy/index.js';
 import { extractApproval, estimateTokens, APPROVAL_GUIDE } from '../src/worker-runtime.js';
 
 const line = (event) => `${JSON.stringify(event)}\n`;
@@ -325,4 +325,69 @@ test('兼容 agy 1.5.x 真实嵌套 stream-json 格式：init / step_update / re
   assert.deepEqual(out.permissionDenials, [
     { tool_name: 'Bash', tool_input: { command: 'git status && rg timezone src/' } }
   ]);
+});
+
+test('listModels 与 getUsage：解析 agy models 和 /usage 结构化配额输出', async () => {
+  const rawModels = '\r⠋ Fetching available models...\rgemini-4-neon-high\tGemini 4 Neon (High)\ngemini-pro-orchestrator        Orchestrator (Carbon)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n';
+  const parsed = parseModelsOutput(rawModels);
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].id, 'gemini-4-neon-high');
+  assert.equal(parsed[0].label, 'Gemini 4 Neon (High)');
+  assert.equal(parsed[0].hasEffortSuffix, true);
+  assert.deepEqual(parsed[0].efforts, []);
+  assert.equal(parsed[1].hasEffortSuffix, false);
+  assert.ok(parsed[1].efforts.includes('high'));
+
+  const resModels = await listModels({ model: 'gemini-4-neon-high' }, {
+    which: () => '/fake/agy',
+    exec: async (bin, args) => {
+      assert.deepEqual(args, ['models']);
+      return { code: 0, stdout: rawModels, stderr: '' };
+    }
+  });
+  assert.equal(resModels.models.length, 3);
+  assert.equal(resModels.current, 'gemini-4-neon-high');
+  assert.equal(resModels.source, 'agy models');
+
+  const usageJson = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        description: 'Within each group, models share limits.',
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.96, reset_time: '2026-12-02T05:06:23Z' },
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.892, reset_time: '2026-12-08T06:07:06Z' }
+            ]
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }
+            ]
+          }
+        ]
+      }
+    }
+  });
+  const parsedUsage = parseUsageOutput(usageJson);
+  assert.equal(parsedUsage.windows.length, 3);
+  assert.equal(parsedUsage.windows[0].remainingPct, 96);
+  assert.equal(parsedUsage.windows[0].label, '5小时');
+  assert.equal(parsedUsage.windows[1].remainingPct, 89);
+  assert.equal(parsedUsage.windows[2].resetsAt, null, '1970 占位重置时间应忽略');
+
+  const resUsage = await getUsage({}, {
+    which: () => '/fake/agy',
+    localStats: { localTasks: 5, localTokens: 12000 },
+    exec: async (bin, args) => {
+      assert.deepEqual(args.slice(0, 4), ['-p', '/usage', '--output-format', 'json']);
+      return { code: 0, stdout: usageJson, stderr: '' };
+    }
+  });
+  assert.equal(resUsage.windows.length, 3);
+  assert.equal(resUsage.stats.localTasks, 5);
 });

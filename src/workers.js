@@ -18,7 +18,7 @@ import { capabilityCatalog, capabilityLabels, normalizeCapabilityIds } from './c
 import { normalizeAliases } from './routing-signals.js';
 import { pickWorker } from './worker-routing.js';
 import { effectivePermissions } from './permissions.js';
-import { which, clearWhichCache as clearWhich, sleep, runCommand, extractApproval, estimateTokens, terminateChildren, APPROVAL_GUIDE, OUTCOME_GUIDE, withOutcome } from './worker-runtime.js';
+import { which, clearWhichCache as clearWhich, sleep, runCommand, queryNdjson, extractApproval, estimateTokens, terminateChildren, APPROVAL_GUIDE, OUTCOME_GUIDE, withOutcome } from './worker-runtime.js';
 import { importPluginEntry } from './plugin-loader.js';
 
 export { which, runCommand, extractApproval, terminateChildren };
@@ -26,7 +26,107 @@ export { which, runCommand, extractApproval, terminateChildren };
 // detect() 的结果缓存几秒：建任务、每次执行、拍板、每条对话都会查可用性，
 // 第三方 Worker 的 detect() 又在主线程同步执行，不缓存会被反复调用。
 const DETECT_TTL_MS = 5000;
+const MODELS_TTL_MS = 10 * 60 * 1000;
+const USAGE_TTL_MS = 2 * 60 * 1000;
+const DEFAULT_COOLDOWN_MS = 30 * 60 * 1000;
 const detectCache = new Map(); // id -> { at, key, module, value }
+const modelsCache = new Map(); // id -> { at, key, value }
+const usageCache = new Map(); // id -> { at, key, value }
+const runtimeUsageCache = new Map(); // id -> 运行时捕获的最新限额/状态快照
+const cooldownMap = new Map(); // id -> { until, reason, setAt }
+const cooldownListeners = new Set();
+const modelsInFlight = new Map(); // id -> Promise
+const usageInFlight = new Map(); // id -> Promise
+
+export function onWorkerCooldownChange(fn) {
+  if (typeof fn === 'function') cooldownListeners.add(fn);
+  return () => cooldownListeners.delete(fn);
+}
+
+function notifyCooldown(id, cooldown) {
+  for (const fn of cooldownListeners) {
+    try { fn(id, cooldown); } catch { /* ignore */ }
+  }
+}
+
+export function getWorkerCooldown(id) {
+  const entry = cooldownMap.get(id);
+  if (!entry) return null;
+  if (entry.until <= Date.now()) {
+    cooldownMap.delete(id);
+    return null;
+  }
+  return { until: entry.until, reason: entry.reason };
+}
+
+export function setWorkerCooldown(id, { until = null, durationMs = DEFAULT_COOLDOWN_MS, reason = '已触达用量上限' } = {}) {
+  const target = Number.isFinite(Number(until)) && Number(until) > Date.now()
+    ? Number(until)
+    : Date.now() + Math.max(60 * 1000, Number(durationMs) || DEFAULT_COOLDOWN_MS);
+  const entry = { until: target, reason: String(reason || '已触达用量上限').slice(0, 200), setAt: Date.now() };
+  cooldownMap.set(id, entry);
+  usageCache.delete(id);
+  notifyCooldown(id, { until: entry.until, reason: entry.reason });
+  return { until: entry.until, reason: entry.reason };
+}
+
+export function clearWorkerCooldown(id) {
+  if (!cooldownMap.has(id)) return false;
+  cooldownMap.delete(id);
+  notifyCooldown(id, null);
+  return true;
+}
+
+function parseResetTimestamp(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    return ms > Date.now() ? ms : null;
+  }
+  const ts = Date.parse(String(raw));
+  return Number.isFinite(ts) && ts > Date.now() ? ts : null;
+}
+
+function syncCooldownFromUsage(id, cfg, usage) {
+  if (!usage || typeof usage !== 'object') return;
+  if (usage.balance) {
+    if (usage.balance.available === false || Number(usage.balance.total) <= 0) {
+      setWorkerCooldown(id, { durationMs: 15 * 60 * 1000, reason: '账户余额不足' });
+    } else {
+      clearWorkerCooldown(id);
+    }
+    return;
+  }
+  if (usage.rateLimited) {
+    const resets = (usage.windows || [])
+      .filter((w) => w.remainingPct === 0 || w.status === 'rejected')
+      .map((w) => parseResetTimestamp(w.resetsAt))
+      .filter(Boolean)
+      .sort((a, b) => a - b)[0] || null;
+    setWorkerCooldown(id, { until: resets, reason: usage.note || '已触达用量上限' });
+    return;
+  }
+  const windows = Array.isArray(usage.windows) ? usage.windows : [];
+  if (!windows.length) return;
+  // 按当前配置模型所属分组判断（如 agy 的 Gemini 组 vs Claude/GPT 组）；未分组时看全部窗口。
+  const model = String(cfg?.model || '').toLowerCase();
+  const groupWindows = windows.filter((w) => {
+    const g = String(w.group || '').toLowerCase();
+    if (!g || !model) return true;
+    if (/claude|gpt/.test(model)) return /claude|gpt/.test(g);
+    if (/gemini|orchestrator/.test(model)) return /gemini/.test(g);
+    return true;
+  });
+  const checked = groupWindows.length ? groupWindows : windows;
+  const depleted = checked.filter((w) => w.remainingPct === 0 || w.status === 'rejected');
+  if (depleted.length) {
+    const until = depleted.map((w) => parseResetTimestamp(w.resetsAt)).filter(Boolean).sort((a, b) => a - b)[0] || null;
+    const label = depleted[0].group ? `${depleted[0].group} ${depleted[0].label}` : depleted[0].label;
+    setWorkerCooldown(id, { until, reason: `${label}配额已用尽` });
+  } else if (checked.some((w) => Number.isFinite(Number(w.remainingPct)) && Number(w.remainingPct) > 0)) {
+    clearWorkerCooldown(id);
+  }
+}
 
 /** 清空命令路径和 detect 结果的缓存（点「检测」、刚装好 CLI 时用）。 */
 export function clearWhichCache() {
@@ -278,7 +378,139 @@ export function saveWorkerConfig(id, { config, enabled, limits, notes, routing }
     ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, config = excluded.config,
       limits = excluded.limits, notes = excluded.notes, routing = excluded.routing, updated_at = excluded.updated_at
   `).run(id, nextEnabled ? 1 : 0, JSON.stringify(normalized), JSON.stringify(nextLimits), nextNotes || null, nextRouting, now());
+  if ((current?.apiKey || '') !== (normalized?.apiKey || '') || Boolean(row ? row.enabled : true) !== nextEnabled) {
+    modelsCache.delete(id);
+    usageCache.delete(id);
+  }
   return availability()[id];
+}
+
+/* ---------------------------- 模型列表与用量查询 ---------------------------- */
+
+function localWorkerStats(id) {
+  try {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const total = db.prepare('SELECT COUNT(*) AS tasks, COALESCE(SUM(tokens), 0) AS tokens, COALESCE(SUM(cost), 0) AS costUsd FROM tasks WHERE worker = ?').get(id) || {};
+    const today = db.prepare('SELECT COUNT(*) AS tasks, COALESCE(SUM(tokens), 0) AS tokens FROM tasks WHERE worker = ? AND created_at >= ?').get(id, startOfDay.getTime()) || {};
+    return {
+      localTasks: Number(total.tasks) || 0,
+      localTokens: Number(total.tokens) || 0,
+      localCostUsd: Number(total.costUsd) || 0,
+      todayTasks: Number(today.tasks) || 0,
+      todayTokens: Number(today.tokens) || 0
+    };
+  } catch {
+    return { localTasks: 0, localTokens: 0, localCostUsd: 0, todayTasks: 0, todayTokens: 0 };
+  }
+}
+
+function inspectContext(descriptor) {
+  return {
+    settings: pluginSettings(),
+    which,
+    exec: runCommand,
+    queryNdjson,
+    localStats: localWorkerStats(descriptor.id),
+    lastRuntimeUsage: runtimeUsageCache.get(descriptor.id) || null
+  };
+}
+
+/** 仅按配置签名作为缓存键（切模型本身不影响账号有哪些可用模型；改 Key 才会影响）。 */
+function inspectCacheKey(descriptor) {
+  const cfg = workerConfig(descriptor);
+  const row = workerRow(descriptor.id);
+  return `${row?.enabled ?? 1}|${cfg?.apiKey ? 'has-key' : 'no-key'}|${settingsRevision()}`;
+}
+
+/** 获取指定 Worker 账号下真实可用的模型列表（带 10 分钟内存缓存和并发去重）。 */
+export async function listWorkerModels(id, { refresh = false } = {}) {
+  const descriptor = workerRegistry.get(id);
+  if (!descriptor || isWorkerDeleted(id)) throw Object.assign(new Error('Worker 不存在'), { statusCode: 404 });
+  const cfg = workerConfig(descriptor);
+  if (typeof descriptor.module.listModels !== 'function') {
+    return { supported: false, models: [], current: String(cfg?.model || ''), source: '', fetchedAt: Date.now() };
+  }
+  const key = inspectCacheKey(descriptor);
+  if (!refresh) {
+    const cached = modelsCache.get(id);
+    if (cached && cached.key === key && Date.now() - cached.at < MODELS_TTL_MS) {
+      return { ...cached.value, current: String(cfg?.model || ''), cached: true };
+    }
+    if (modelsInFlight.has(id)) return modelsInFlight.get(id);
+  }
+  const task = (async () => {
+    const raw = await descriptor.module.listModels(cfg, inspectContext(descriptor));
+    const models = Array.isArray(raw?.models) ? raw.models : [];
+    const value = {
+      supported: true,
+      models,
+      current: String(cfg?.model || ''),
+      plan: String(raw?.plan || ''),
+      source: String(raw?.source || ''),
+      fetchedAt: Date.now()
+    };
+    modelsCache.set(id, { at: Date.now(), key, value });
+    return value;
+  })();
+  modelsInFlight.set(id, task);
+  try {
+    return await task;
+  } finally {
+    if (modelsInFlight.get(id) === task) modelsInFlight.delete(id);
+  }
+}
+
+/** 获取指定 Worker 的真实用量 / 限额 / 余额（带 2 分钟内存缓存和并发去重）。 */
+export async function getWorkerUsage(id, { refresh = false } = {}) {
+  const descriptor = workerRegistry.get(id);
+  if (!descriptor || isWorkerDeleted(id)) throw Object.assign(new Error('Worker 不存在'), { statusCode: 404 });
+  const cfg = workerConfig(descriptor);
+  const local = localWorkerStats(id);
+  if (typeof descriptor.module.getUsage !== 'function') {
+    return { supported: false, windows: [], stats: local, updatedAt: Date.now() };
+  }
+  const key = inspectCacheKey(descriptor);
+  if (!refresh) {
+    const cached = usageCache.get(id);
+    if (cached && cached.key === key && Date.now() - cached.at < USAGE_TTL_MS) {
+      return { ...cached.value, stats: { ...(cached.value.stats || {}), ...local }, cached: true };
+    }
+    if (usageInFlight.has(id)) return usageInFlight.get(id);
+  }
+  const task = (async () => {
+    const raw = await descriptor.module.getUsage(cfg, inspectContext(descriptor));
+    const value = {
+      supported: true,
+      plan: String(raw?.plan || ''),
+      windows: Array.isArray(raw?.windows) ? raw.windows : [],
+      balance: raw?.balance || null,
+      rateLimited: Boolean(raw?.rateLimited),
+      stats: { ...(raw?.stats || {}), ...local },
+      note: String(raw?.note || ''),
+      updatedAt: Number(raw?.updatedAt) || Date.now()
+    };
+    syncCooldownFromUsage(id, cfg, value);
+    value.cooldown = getWorkerCooldown(id);
+    usageCache.set(id, { at: Date.now(), key, value });
+    return value;
+  })();
+  usageInFlight.set(id, task);
+  try {
+    return await task;
+  } finally {
+    if (usageInFlight.get(id) === task) usageInFlight.delete(id);
+  }
+}
+
+export function clearWorkerInspectCache(id = null) {
+  if (id) {
+    modelsCache.delete(id);
+    usageCache.delete(id);
+  } else {
+    modelsCache.clear();
+    usageCache.clear();
+  }
 }
 
 /* --------------------------------- 检测 --------------------------------- */
@@ -418,7 +650,10 @@ export function availability() {
       limits: workerLimits(descriptor.id),
       limitDefaults: limitDefaults(descriptor),
       configSchema: manifest.config || [],
-      config: maskConfig(descriptor, workerConfig(descriptor))
+      config: maskConfig(descriptor, workerConfig(descriptor)),
+      supportsModels: typeof descriptor.module.listModels === 'function',
+      supportsUsage: typeof descriptor.module.getUsage === 'function',
+      cooldown: getWorkerCooldown(descriptor.id)
     };
   });
   return out;
@@ -446,7 +681,8 @@ export function workerCatalog({ onlyAvailable = false, load = null } = {}) {
       capabilities: item.capabilities,
       capabilityLabels: item.capabilityLabels,
       source: item.source,
-      load: load?.[id] || null
+      load: load?.[id] || null,
+      cooldown: item.cooldown || null
     }));
 }
 
@@ -520,14 +756,33 @@ function hostContext(descriptor, task, ctx) {
     which,
     sleep: (ms) => sleep(ms, signal),
     parseApproval: extractApproval,
-    estimateTokens
+    estimateTokens,
+    // 执行期捕获到实时限额/用量事件（如 Claude 的 rate_limit_event）时回写给宿主，供设置页展示与冷却判断。
+    reportUsage: (data) => {
+      if (!data || typeof data !== 'object') return;
+      runtimeUsageCache.set(descriptor.id, { ...(runtimeUsageCache.get(descriptor.id) || {}), ...data });
+      usageCache.delete(descriptor.id);
+      if (data.rateLimited) {
+        const list = Array.isArray(data.rateLimits) ? data.rateLimits : [];
+        const until = parseResetTimestamp(data.resetsAt)
+          || list.map((item) => parseResetTimestamp(item?.resetsAt ?? item?.resets_at)).filter(Boolean).sort((a, b) => a - b)[0]
+          || null;
+        setWorkerCooldown(descriptor.id, { until, reason: data.limitMessage || '已触达用量上限' });
+      } else if (Array.isArray(data.rateLimits)) {
+        const rejected = data.rateLimits.find((item) => item?.status === 'rejected' || Number(item?.utilization) >= 1);
+        if (rejected) {
+          const until = parseResetTimestamp(rejected.resetsAt ?? rejected.resets_at);
+          setWorkerCooldown(descriptor.id, { until, reason: '已触达用量上限' });
+        }
+      }
+    }
   };
 }
 
 /** 在独立线程里运行插件的 execute；主线程只转发进度、断点和模型调用。 */
 function runInThread(descriptor, task, host) {
   const entry = pathToFileURL(path.join(descriptor.dir, descriptor.manifest.entry)).href;
-  const { signal, emit, activity, log, checkpoint, llm, exec: _exec, which: _which, sleep: _sleep, parseApproval: _parse, estimateTokens: _tokens, ...plain } = host;
+  const { signal, emit, activity, log, checkpoint, llm, exec: _exec, which: _which, sleep: _sleep, parseApproval: _parse, estimateTokens: _tokens, reportUsage: _reportUsage, ...plain } = host;
   const runEnv = host.run ? { JINGJING_RUN_ID: host.run.id, JINGJING_RUN_TOKEN: host.run.token, JINGJING_REPORT_URL: host.run.reportUrl } : {};
   return new Promise((resolve) => {
     let settled = false;

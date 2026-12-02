@@ -1,5 +1,5 @@
 // 设置 → Worker：执行器列表、兜底 Worker、分配规则。所有操作即时生效。
-import { $, state, changed, esc, toast, api, uploadPlugin, workerLabel, workerEntries, workerIds, ABILITY_LABEL } from './core.js';
+import { $, state, changed, esc, toast, api, tokensText, uploadPlugin, workerLabel, workerEntries, workerIds, ABILITY_LABEL } from './core.js';
 import { icon, openDialog, ask } from './ui.js';
 
 const WORKER_LIMIT_FIELDS = [
@@ -8,12 +8,18 @@ const WORKER_LIMIT_FIELDS = [
   { key: 'retries', label: '失败自动重试次数', min: 0, max: 3, help: '编码类 Agent 建议保持 0，避免重复花费' }
 ];
 const ORIGIN = { builtin: '内置', official: '官方插件', user: '我的插件' };
+const EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
+
+// 每个 Worker 最近一次拉到的真实模型列表与用量/限额状态（内存态，刷新页面后按需拉取）。
+const workerModelsState = {}; // id -> { loading, error, data }
+const workerUsageState = {}; // id -> { loading, error, data }
 
 export function renderWorkerPage() {
   renderCapabilities();
   renderFallbackSelect();
   renderWorkerList();
   renderWorkerRules();
+  prefetchWorkerInspects();
 }
 
 /* ------------------------------ 本机能力 ------------------------------- */
@@ -125,6 +131,225 @@ function renderFallbackSelect() {
   select.value = current;
 }
 
+function shortGroupName(name) {
+  const text = String(name || '').trim();
+  if (/^gemini\s+models$/i.test(text)) return 'Gemini';
+  if (/^claude\s+and\s+gpt/i.test(text)) return 'Claude/GPT';
+  if (/^(claude|codex)$/i.test(text)) return '';
+  return text;
+}
+
+function formatResetCountdown(iso) {
+  if (!iso) return '';
+  const diffMs = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return '';
+  const mins = Math.ceil(diffMs / 60000);
+  if (mins < 60) return `${mins}分钟后重置`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins && hours < 6 ? `${hours}小时${remMins}分后重置` : `${hours}小时后重置`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours ? `${days}天${remHours}小时后重置` : `${days}天后重置`;
+}
+
+function currencySymbol(code) {
+  const c = String(code || '').toUpperCase();
+  if (c === 'CNY' || c === 'RMB') return '¥';
+  if (c === 'USD') return '$';
+  return c ? `${c} ` : '';
+}
+
+function modelSupportsEffort(w, modelId, models) {
+  const hasEffortField = (w.configSchema || []).some((f) => f.key === 'effort');
+  if (!hasEffortField) return { show: false, options: [] };
+  const schemaField = (w.configSchema || []).find((f) => f.key === 'effort');
+  const defaultOpts = (schemaField?.options || []).filter((o) => o.value).map((o) => o.value);
+  const id = String(modelId || '').trim();
+  const found = (models || []).find((m) => m.id === id);
+  if (found) {
+    if (found.hasEffortSuffix || (Array.isArray(found.efforts) && found.efforts.length === 0)) {
+      return { show: false, options: [] };
+    }
+    if (Array.isArray(found.efforts) && found.efforts.length) {
+      return { show: true, options: found.efforts };
+    }
+  }
+  if (w.id === 'agy' && id && EFFORT_SUFFIX_RE.test(id)) return { show: false, options: [] };
+  return { show: true, options: defaultOpts };
+}
+
+function renderUsagePills(id, w) {
+  if (!w.supportsUsage) return '';
+  const st = workerUsageState[id];
+  if (!st || (st.loading && !st.data)) {
+    return '<div class="wusage-row"><span class="wusage-muted">正在获取用量与限额…</span></div>';
+  }
+  if (st.error && !st.data) {
+    return `<div class="wusage-row"><span class="wusage-muted is-warn" title="${esc(st.error)}">用量暂未获取：${esc(st.error.slice(0, 60))}</span></div>`;
+  }
+  const u = st.data;
+  if (!u) return '';
+  const chips = [];
+  const cooldown = u.cooldown || w.cooldown;
+  if (cooldown && Number(cooldown.until) > Date.now()) {
+    const untilText = new Date(cooldown.until).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    chips.push(`<span class="wchip is-danger" title="${esc(cooldown.reason || '已触达限额，冷却期间将自动跳过')}">冷却至 ${esc(untilText)}</span>`);
+  }
+  if (u.plan && !/^(Antigravity|DeepSeek API)$/i.test(u.plan)) {
+    chips.push(`<span class="wchip is-plan">${esc(u.plan)}</span>`);
+  }
+  if (u.balance) {
+    const sym = currencySymbol(u.balance.currency);
+    const totalNum = Number(u.balance.total);
+    const tone = u.balance.available === false || (Number.isFinite(totalNum) && totalNum <= 0) ? 'is-danger' : Number.isFinite(totalNum) && totalNum < 5 ? 'is-warn' : 'is-ok';
+    const tip = [
+      `总余额：${sym}${u.balance.total}`,
+      u.balance.granted ? `赠送：${sym}${u.balance.granted}` : '',
+      u.balance.toppedUp ? `充值：${sym}${u.balance.toppedUp}` : ''
+    ].filter(Boolean).join('\n');
+    chips.push(`<span class="wchip ${tone}" title="${esc(tip)}">余额 ${esc(sym)}${esc(u.balance.total)}</span>`);
+  }
+  for (const win of Array.isArray(u.windows) ? u.windows : []) {
+    const rem = Number.isFinite(Number(win.remainingPct)) ? Number(win.remainingPct) : null;
+    if (rem === null) continue;
+    const grp = shortGroupName(win.group);
+    const name = [grp, win.label].filter(Boolean).join(' ');
+    const resetText = formatResetCountdown(win.resetsAt);
+    const tone = rem <= 5 ? 'is-danger' : rem <= 25 ? 'is-warn' : 'is-ok';
+    const tip = [win.group ? `${win.group} · ${win.label}` : win.label, `剩余 ${rem}%`, resetText, win.description].filter(Boolean).join('\n');
+    chips.push(`
+      <span class="wchip is-meter ${tone}" title="${esc(tip)}">
+        <span class="wchip-label">${esc(name)}</span>
+        <span class="wmeter"><i style="width:${rem}%"></i></span>
+        <b>${rem}%</b>
+        ${resetText && win.label === '5小时' ? `<em class="wchip-reset">${esc(resetText.replace('后重置', ''))}</em>` : ''}
+      </span>`);
+  }
+  const stats = u.stats || {};
+  const statParts = [];
+  if (stats.weekRequests > 0) statParts.push(`近7天 ${stats.weekRequests} 次`);
+  else if (stats.todayTasks > 0) statParts.push(`今日 ${stats.todayTasks} 任务`);
+  if (stats.localTasks > 0) {
+    const costPart = stats.localCostUsd > 0 ? ` · $${stats.localCostUsd.toFixed(2)}` : '';
+    statParts.push(`累计 ${stats.localTasks} 任务 · ${tokensText(stats.localTokens)} tokens${costPart}`);
+  } else if (stats.recent7dTokens > 0) {
+    statParts.push(`近7天 ${tokensText(stats.recent7dTokens)} tokens`);
+  }
+  if (statParts.length) {
+    chips.push(`<span class="wusage-muted">${esc(statParts.join(' · '))}</span>`);
+  }
+  if (u.rateLimited && u.note) {
+    chips.push(`<span class="wchip is-danger" title="${esc(u.note)}">已触达限额</span>`);
+  } else if (u.note && !u.windows?.length && !u.balance) {
+    chips.push(`<span class="wusage-muted" title="${esc(u.note)}">${esc(u.note)}</span>`);
+  }
+  if (!chips.length) return '';
+  return `<div class="wusage-row">${chips.join('')}</div>`;
+}
+
+function renderWorkerMeta(id, w) {
+  if (!w.supportsModels && !w.supportsUsage) return '';
+  if (!w.enabled || !w.available) return '';
+  const mState = workerModelsState[id];
+  const uState = workerUsageState[id];
+  const models = mState?.data?.models || [];
+  const currentModel = String(w.config?.model || '').trim();
+  const currentEffort = String(w.config?.effort || '').trim();
+  const loading = Boolean(mState?.loading || uState?.loading);
+
+  let modelControls = '';
+  if (w.supportsModels) {
+    const options = [{ value: '', label: mState?.loading && !models.length ? '默认模型（正在拉取列表…）' : '默认模型' }];
+    let hasCurrent = !currentModel;
+    for (const m of models) {
+      if (m.id === currentModel) hasCurrent = true;
+      const suffix = m.resolvedModel && m.resolvedModel !== m.id ? ` (${m.resolvedModel})` : m.label !== m.id && !m.label.includes(m.id) ? '' : '';
+      options.push({ value: m.id, label: `${m.label || m.id}${suffix}` });
+    }
+    if (!hasCurrent) options.splice(1, 0, { value: currentModel, label: currentModel });
+    const eff = modelSupportsEffort({ ...w, id }, currentModel, models);
+    modelControls = `
+      <div class="wmodel-row">
+        <label class="wmodel-pick" title="${esc(mState?.error ? `拉取模型失败：${mState.error}` : mState?.data?.source ? `模型来源：${mState.data.source}` : '切换该 Worker 使用的模型')}">
+          <span>模型</span>
+          <select class="wselect" data-worker-model="${esc(id)}">
+            ${options.map((o) => `<option value="${esc(o.value)}" ${o.value === currentModel ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+          </select>
+        </label>
+        ${eff.show ? `
+          <label class="wmodel-pick" title="推理强度">
+            <span>强度</span>
+            <select class="wselect is-effort" data-worker-effort="${esc(id)}">
+              <option value="" ${!currentEffort ? 'selected' : ''}>跟随模型</option>
+              ${eff.options.map((lv) => `<option value="${esc(lv)}" ${lv === currentEffort ? 'selected' : ''}>${esc(lv)}</option>`).join('')}
+            </select>
+          </label>` : ''}
+        <button type="button" class="icon-btn xs wrefresh-btn ${loading ? 'is-spinning' : ''}" data-worker-refresh="${esc(id)}" title="刷新可用模型与实时用量" ${loading ? 'disabled' : ''}>${icon('refresh', 'sm')}</button>
+        ${mState?.error && !models.length ? `<span class="wusage-muted is-warn" title="${esc(mState.error)}">模型拉取失败</span>` : ''}
+      </div>`;
+  }
+  return `<div class="wmeta" data-worker-meta="${esc(id)}">${modelControls}${renderUsagePills(id, w)}</div>`;
+}
+
+function patchWorkerMetaDom(id) {
+  const w = state.workers?.[id];
+  const box = $(`[data-worker-meta="${CSS.escape(id)}"]`);
+  if (!w || !box) return;
+  // 如果用户正在操作这个 Worker 的下拉框，先不重绘避免打断选择。
+  if (box.contains(document.activeElement) && document.activeElement.tagName === 'SELECT') return;
+  const wrap = document.createElement('div');
+  wrap.innerHTML = renderWorkerMeta(id, w);
+  const next = wrap.firstElementChild;
+  if (next) box.replaceWith(next);
+}
+
+async function fetchWorkerModels(id, { refresh = false } = {}) {
+  const w = state.workers?.[id];
+  if (!w?.supportsModels) return null;
+  const prev = workerModelsState[id];
+  if (!refresh && (prev?.loading || prev?.data)) return prev.data || null;
+  workerModelsState[id] = { loading: true, error: '', data: prev?.data || null };
+  patchWorkerMetaDom(id);
+  try {
+    const data = await api(`/api/workers/${encodeURIComponent(id)}/models${refresh ? '?refresh=1' : ''}`);
+    workerModelsState[id] = { loading: false, error: '', data };
+    return data;
+  } catch (err) {
+    workerModelsState[id] = { loading: false, error: err.message, data: prev?.data || null };
+    return null;
+  } finally {
+    patchWorkerMetaDom(id);
+  }
+}
+
+async function fetchWorkerUsage(id, { refresh = false } = {}) {
+  const w = state.workers?.[id];
+  if (!w?.supportsUsage) return null;
+  const prev = workerUsageState[id];
+  if (!refresh && (prev?.loading || prev?.data)) return prev.data || null;
+  workerUsageState[id] = { loading: true, error: '', data: prev?.data || null };
+  patchWorkerMetaDom(id);
+  try {
+    const data = await api(`/api/workers/${encodeURIComponent(id)}/usage${refresh ? '?refresh=1' : ''}`);
+    workerUsageState[id] = { loading: false, error: '', data };
+    return data;
+  } catch (err) {
+    workerUsageState[id] = { loading: false, error: err.message, data: prev?.data || null };
+    return null;
+  } finally {
+    patchWorkerMetaDom(id);
+  }
+}
+
+function prefetchWorkerInspects() {
+  for (const [id, w] of workerEntries()) {
+    if (!w.enabled || !w.available) continue;
+    if (w.supportsModels) fetchWorkerModels(id);
+    if (w.supportsUsage) fetchWorkerUsage(id);
+  }
+}
+
 function renderWorkerList() {
   const box = $('#worker-grid');
   if (!box) return;
@@ -147,6 +372,7 @@ function renderWorkerList() {
         <div class="lrow-main">
           <b>${esc(w.label || key)}<span class="badge">${esc(ORIGIN[w.origin] || 'Worker 插件')}</span></b>
           ${line}
+          ${renderWorkerMeta(key, w)}
         </div>
         <div class="lrow-actions">
           <button type="button" class="icon-btn sm" data-worker-move="up" data-id="${id}" title="上移（提高优先级）" ${index === 0 ? 'disabled' : ''}>${icon('up', 'sm')}</button>
@@ -160,7 +386,15 @@ function renderWorkerList() {
   }).join('');
 }
 
-function workerConfigFields(w) {
+function workerModelDatalistOptions(id) {
+  const models = workerModelsState[id]?.data?.models || [];
+  return models.map((m) => {
+    const label = m.label && m.label !== m.id ? `${m.label}${m.resolvedModel && m.resolvedModel !== m.id ? ` · ${m.resolvedModel}` : ''}` : (m.description || '');
+    return `<option value="${esc(m.id)}">${esc(label)}</option>`;
+  }).join('');
+}
+
+function workerConfigFields(id, w) {
   return (w.configSchema || []).map((field) => {
     const value = w.config?.[field.key];
     const attrs = `name="worker.${esc(field.key)}"`;
@@ -168,13 +402,29 @@ function workerConfigFields(w) {
       return `<label class="switch-row span-2"><span><b>${esc(field.label)}</b></span><input type="checkbox" class="switch" ${attrs} ${value ? 'checked' : ''}></label>`;
     }
     if (field.type === 'select') {
-      return `<label class="field"><span>${esc(field.label)}</span><select ${attrs}>${(field.options || []).map((o) => `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select></label>`;
+      return `<label class="field"><span>${esc(field.label)}</span><select ${attrs}>${(field.options || []).map((o) => `<option value="${esc(o.value)}" ${String(o.value) === String(value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select>${field.help ? `<small>${esc(field.help)}</small>` : ''}</label>`;
     }
     if (field.type === 'textarea') {
       return `<label class="field span-2"><span>${esc(field.label)}</span><textarea rows="3" ${attrs}>${esc(value ?? '')}</textarea></label>`;
     }
     if (field.type === 'folder') {
       return `<div class="field"><span>${esc(field.label)}</span><input type="text" ${attrs} data-folder value="${esc(value ?? '')}" placeholder="${esc(field.placeholder || '')}" />${field.help ? `<small>${esc(field.help)}</small>` : ''}</div>`;
+    }
+    if (field.key === 'model' && w.supportsModels) {
+      const listId = `worker-models-dl-${id}`;
+      const models = workerModelsState[id]?.data?.models || [];
+      const help = field.help ? `<small>${esc(field.help)}</small>` : '';
+      return `
+        <div class="field">
+          <span>${esc(field.label)}</span>
+          <div class="wmodel-input-row">
+            <input type="text" ${attrs} list="${esc(listId)}" value="${esc(value ?? '')}" placeholder="${esc(field.placeholder || '')}" autocomplete="off" />
+            <button type="button" class="btn xs" data-dialog-fetch-models="${esc(id)}" title="拉取当前账号真实可用模型">${icon('refresh', 'sm')}刷新</button>
+          </div>
+          <datalist id="${esc(listId)}">${workerModelDatalistOptions(id)}</datalist>
+          <small class="wmodel-dialog-hint" data-dialog-models-hint="${esc(id)}">${models.length ? `已获取 ${models.length} 个可用模型，点输入框可下拉选择` : ''}</small>
+          ${help}
+        </div>`;
     }
     const type = field.type === 'number' ? 'number' : field.type === 'password' ? 'password' : 'text';
     const help = field.help ? `<small>${esc(field.help)}</small>` : '';
@@ -213,7 +463,7 @@ function configureWorker(id) {
     desc: `${w.description ? `${w.description}\n` : ''}这些配置只属于当前主机的这个 Worker；运行限制留空表示用默认值。`,
     body: `
       <label class="switch-row"><span><b>启用</b><small>关掉后不会再派活给它。</small></span><input type="checkbox" class="switch" name="worker.enabled" ${w.enabled ? 'checked' : ''}></label>
-      <div class="grid-2">${workerConfigFields(w)}${workerRoutingFields(w)}</div>
+      <div class="grid-2">${workerConfigFields(id, w)}${workerRoutingFields(w)}</div>
       <div class="grid-2">${workerLimitFields(w)}</div>
       <label class="field"><span>本机补充说明</span>
         <textarea name="worker.notes" maxlength="300" rows="3" placeholder="比如：已接入 TAPD MCP，能查需求、缺陷和迭代进度">${esc(w.notes || '')}</textarea>
@@ -225,6 +475,9 @@ function configureWorker(id) {
       for (const field of w.configSchema || []) {
         const raw = values[`worker.${field.key}`];
         configValues[field.key] = field.type === 'checkbox' ? Boolean(raw) : field.type === 'number' ? Number(raw) : raw;
+      }
+      if (id === 'agy' && configValues.model && EFFORT_SUFFIX_RE.test(String(configValues.model).trim())) {
+        configValues.effort = '';
       }
       const limits = {};
       for (const field of WORKER_LIMIT_FIELDS) {
@@ -240,9 +493,55 @@ function configureWorker(id) {
       toast('Worker 配置已保存。');
     }
   });
+  if (w.supportsModels) {
+    const syncDialogModels = async (refresh = false) => {
+      const dl = $(`#worker-models-dl-${CSS.escape(id)}`);
+      const hint = $(`[data-dialog-models-hint="${CSS.escape(id)}"]`);
+      const btn = $(`[data-dialog-fetch-models="${CSS.escape(id)}"]`);
+      if (btn) btn.disabled = true;
+      if (hint) hint.textContent = '正在拉取真实可用模型…';
+      const res = await fetchWorkerModels(id, { refresh });
+      if (dl) dl.innerHTML = workerModelDatalistOptions(id);
+      if (hint) {
+        const err = workerModelsState[id]?.error;
+        hint.textContent = res?.models?.length
+          ? `✓ 已获取 ${res.models.length} 个可用模型（${res.source || '实时'}），点输入框可下拉选择`
+          : err ? `✗ ${err}` : '';
+      }
+      if (btn) btn.disabled = false;
+    };
+    const btn = $(`[data-dialog-fetch-models="${CSS.escape(id)}"]`);
+    btn?.addEventListener('click', () => syncDialogModels(true));
+    if (!workerModelsState[id]?.data && w.available) syncDialogModels(false);
+    // agy 选了自带推理强度后缀的模型时，顺手把推理强度清空避免冲突。
+    const modelInput = $('#dialog-body input[name="worker.model"]');
+    const effortSelect = $('#dialog-body select[name="worker.effort"]');
+    if (id === 'agy' && modelInput && effortSelect) {
+      const syncEffort = () => {
+        const hasSuffix = EFFORT_SUFFIX_RE.test(modelInput.value.trim());
+        effortSelect.disabled = hasSuffix;
+        if (hasSuffix) effortSelect.value = '';
+      };
+      modelInput.addEventListener('input', syncEffort);
+      syncEffort();
+    }
+  }
 }
 
 $('#worker-grid')?.addEventListener('click', async (event) => {
+  const refresh = event.target.closest('[data-worker-refresh]');
+  if (refresh) {
+    const id = refresh.dataset.workerRefresh;
+    await Promise.all([
+      fetchWorkerModels(id, { refresh: true }),
+      fetchWorkerUsage(id, { refresh: true })
+    ]);
+    const mErr = workerModelsState[id]?.error;
+    const uErr = workerUsageState[id]?.error;
+    if (mErr || uErr) toast(`刷新部分失败：${mErr || uErr}`, 4000);
+    else toast(`已刷新「${workerLabel(id)}」的模型与用量。`);
+    return;
+  }
   const move = event.target.closest('[data-worker-move]');
   if (move) {
     move.disabled = true;
@@ -293,6 +592,50 @@ $('#worker-grid')?.addEventListener('click', async (event) => {
 });
 
 $('#worker-grid')?.addEventListener('change', async (event) => {
+  const modelSelect = event.target.closest('[data-worker-model]');
+  if (modelSelect) {
+    const id = modelSelect.dataset.workerModel;
+    const w = state.workers?.[id];
+    const nextModel = modelSelect.value;
+    const models = workerModelsState[id]?.data?.models || [];
+    const eff = modelSupportsEffort({ ...(w || {}), id }, nextModel, models);
+    const patch = { model: nextModel };
+    if (!eff.show && w?.config?.effort) patch.effort = '';
+    else if (eff.show && w?.config?.effort && eff.options.length && !eff.options.includes(w.config.effort)) patch.effort = '';
+    modelSelect.disabled = true;
+    try {
+      const data = await api(`/api/workers/${encodeURIComponent(id)}`, { method: 'PUT', body: { config: patch } });
+      state.workers = data.workers;
+      changed('workers');
+      const picked = models.find((m) => m.id === nextModel);
+      toast(`「${workerLabel(id)}」模型已切为 ${picked?.label || nextModel || '默认模型'}。`);
+    } catch (err) {
+      modelSelect.value = w?.config?.model || '';
+      toast(err.message);
+    } finally {
+      modelSelect.disabled = false;
+    }
+    return;
+  }
+  const effortSelect = event.target.closest('[data-worker-effort]');
+  if (effortSelect) {
+    const id = effortSelect.dataset.workerEffort;
+    const w = state.workers?.[id];
+    const nextEffort = effortSelect.value;
+    effortSelect.disabled = true;
+    try {
+      const data = await api(`/api/workers/${encodeURIComponent(id)}`, { method: 'PUT', body: { config: { effort: nextEffort } } });
+      state.workers = data.workers;
+      changed('workers');
+      toast(`「${workerLabel(id)}」推理强度已切为 ${nextEffort || '跟随模型'}。`);
+    } catch (err) {
+      effortSelect.value = w?.config?.effort || '';
+      toast(err.message);
+    } finally {
+      effortSelect.disabled = false;
+    }
+    return;
+  }
   const input = event.target.closest('[data-worker-enabled]');
   if (!input) return;
   const id = input.dataset.workerEnabled;

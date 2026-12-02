@@ -1,14 +1,20 @@
+import path from 'node:path';
+import { SANDBOX_DIR } from './config.js';
 import { db, now, uid, getSettings, saveSettings, maskSettings, rowTask, rowApproval, event, transaction } from './db.js';
 import { TASK_OUTCOMES as OUTCOMES } from './worker-runtime.js';
 import { bus } from './events.js';
 import * as memory from './memory.js';
 import * as lifecycle from './lifecycle.js';
 import * as workflows from './workflows.js';
-import { runWorker, availability, isWorker, workerLimits, workerRecovery, workerLabelOf, defaultWorker, reportUrl, workerCatalog, terminateChildren, extraDirsFor } from './workers.js';
+import {
+  runWorker, availability, isWorker, workerLimits, workerRecovery, workerLabelOf, defaultWorker,
+  reportUrl, workerCatalog, terminateChildren, extraDirsFor,
+  getWorkerCooldown, setWorkerCooldown, clearWorkerCooldown, onWorkerCooldownChange
+} from './workers.js';
 import { LEVELS, LEVEL_LABEL, effectivePermissions, workspaceFor, normalizeWorkspacePermission, requestFromDenials, describeRequest, isEmptyRequest, mergeGrant, mergeWorkspacePermission } from './permissions.js';
 import { matchEntities } from './entities.js';
 import { buildMemoryContext, injectionPayload } from './context.js';
-import { namedWorker, handoffWorker } from './worker-routing.js';
+import { namedWorker, handoffWorker, mostIdle, isCoolingDown } from './worker-routing.js';
 import { ensureWorkerRule, listWorkerRules } from './worker-rules.js';
 import * as channels from './channels.js';
 import * as sourceLinks from './source-links.js';
@@ -26,6 +32,57 @@ const SHUTDOWN_NOTE = '服务退出时中断';
 let pumping = false;
 let stopping = false;
 let heartbeatTimer = null;
+const cooldownTimers = new Map(); // workerId -> Timeout
+const WRITE_ABILITIES = new Set(['code', 'write-file', 'manage-files']);
+
+function parseTaskOptions(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try { return JSON.parse(raw) || {}; } catch { return {}; }
+}
+
+function patchTaskOptions(taskId, patch) {
+  const row = db.prepare('SELECT options FROM tasks WHERE id = ?').get(taskId);
+  if (!row) return;
+  const next = { ...parseTaskOptions(row.options), ...patch };
+  for (const [k, v] of Object.entries(next)) {
+    if (v === undefined) delete next[k];
+  }
+  db.prepare('UPDATE tasks SET options = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), now(), taskId);
+}
+
+function taskWorkspaceKey(task, settings) {
+  return path.resolve(task?.cwd || settings?.defaultCwd || SANDBOX_DIR);
+}
+
+/** 具有文件/代码写能力且本次权限不是只读的任务，视为「写任务」，需要参与同工作区互斥锁。 */
+function isWritableTask(task, settings, catalog = null) {
+  const level = effectivePermissions(task, settings).level;
+  if (level === 'read') return false;
+  const list = catalog || workerCatalog();
+  const info = list.find((w) => w.id === task.worker);
+  if (!info) return false;
+  return (info.abilities || []).some((ab) => WRITE_ABILITIES.has(ab));
+}
+
+onWorkerCooldownChange((workerId, cooldown) => {
+  const prev = cooldownTimers.get(workerId);
+  if (prev) {
+    clearTimeout(prev);
+    cooldownTimers.delete(workerId);
+  }
+  if (!cooldown) {
+    pump();
+    return;
+  }
+  const delay = Math.max(200, Math.min(cooldown.until - Date.now() + 250, 2147483000));
+  const timer = setTimeout(() => {
+    cooldownTimers.delete(workerId);
+    pump();
+  }, delay);
+  timer.unref?.();
+  cooldownTimers.set(workerId, timer);
+});
 
 function emitTask(task) {
   bus.emit('task/updated', { task });
@@ -359,6 +416,8 @@ export function stats() {
     .get(today.toISOString()).c;
   const tokens = db.prepare('SELECT COALESCE(SUM(tokens),0) AS t, COALESCE(SUM(cost),0) AS c FROM tasks').get();
   const memories = db.prepare('SELECT COUNT(*) AS c FROM memories').get().c;
+  const currentSettings = getSettings();
+  const scheduleMode = currentSettings.scheduleMode || (currentSettings.queuePaused ? 'collect' : 'auto');
   return {
     counts,
     archived,
@@ -369,7 +428,10 @@ export function stats() {
     memories,
     pendingApprovals: db.prepare("SELECT COUNT(*) AS c FROM approvals WHERE status='pending'").get().c,
     running: running.size,
-    paused: Boolean(getSettings().queuePaused)
+    scheduleMode,
+    autoRunP1: Boolean(currentSettings.autoRunP1),
+    paused: scheduleMode !== 'auto',
+    sourcesPaused: scheduleMode === 'paused'
   };
 }
 
@@ -742,7 +804,18 @@ async function execute(task, { manual = false, by = 'user' } = {}) {
     lifecycle.heartbeat([run.id]);
   };
 
-  running.set(task.id, { controller, startedAt: Date.now(), worker: task.worker, runId: run.id, report });
+  const workspaceKey = taskWorkspaceKey(task, settings);
+  const writable = isWritableTask(task, settings);
+  running.set(task.id, {
+    controller,
+    startedAt: Date.now(),
+    worker: task.worker,
+    workspace: workspaceKey,
+    writable,
+    title: task.title || '',
+    runId: run.id,
+    report
+  });
   ensureHeartbeat();
   const timer = setTimeout(() => controller.abort('timeout'), limits.timeoutMinutes * 60 * 1000);
   timer.unref?.();
@@ -889,6 +962,7 @@ async function execute(task, { manual = false, by = 'user' } = {}) {
       return;
     }
     outcome = 'done';
+    clearWorkerCooldown(task.worker);
     const summary = result.summary || '完成';
     // 静静做完只能进入「本轮已结束」或「等你处理」的中间结论（proposed / partial / blocked）；
     // 最终「已完成（归档）」只能由主人手动确认，Worker 不得自行标记 completed。
@@ -996,33 +1070,104 @@ export function workerLoad() {
   return out;
 }
 
+/**
+ * 临门一脚空闲重派（Late Binding）：
+ * 仅对「未点名锁定（workerPinned === false）或有多个候选（workerCandidates）」且尚未建立会话的排队任务生效。
+ * 当原定 Worker 满载、正在限流冷却或不可用时，尝试改派给此刻空闲、健康且能力完全覆盖的同类 Worker。
+ */
+function pickLateBoundWorker(task, opts, { perWorker, catalog }) {
+  if (task.resume_payload?.session_id) return null;
+  const candidates = Array.isArray(opts.workerCandidates) ? opts.workerCandidates.filter(Boolean) : [];
+  if (opts.workerPinned !== false && candidates.length <= 1) return null;
+  const current = catalog.find((w) => w.id === task.worker);
+  const currentBusy = (perWorker.get(task.worker) || 0) >= workerLimits(task.worker).concurrency;
+  const currentCooling = Boolean(getWorkerCooldown(task.worker));
+  const currentUnavailable = !current || current.available === false;
+  if (!currentBusy && !currentCooling && !currentUnavailable) return null;
+
+  const requiredAbilities = Array.isArray(opts.requiredAbilities) && opts.requiredAbilities.length
+    ? opts.requiredAbilities
+    : (current?.abilities?.includes('code') ? ['code'] : (current?.abilities || []));
+  const requiredCaps = Array.isArray(opts.requiredCapabilities) ? opts.requiredCapabilities : [];
+
+  const pool = catalog.filter((w) => {
+    if (!w || w.id === task.worker || w.available === false) return false;
+    if (candidates.length > 1 && !candidates.includes(w.id)) return false;
+    if (isCoolingDown(w) || getWorkerCooldown(w.id)) return false;
+    if ((perWorker.get(w.id) || 0) >= workerLimits(w.id).concurrency) return false;
+    if (!requiredAbilities.every((ab) => (w.abilities || []).includes(ab))) return false;
+    if (requiredCaps.length && !requiredCaps.every((cap) => (w.capabilities || []).includes(cap))) return false;
+    return true;
+  });
+  if (!pool.length) return null;
+  const picked = mostIdle(pool);
+  if (!picked) return null;
+  return {
+    worker: picked.id,
+    reason: currentCooling ? 'cooldown' : currentUnavailable ? 'unavailable' : 'busy'
+  };
+}
+
 function pump() {
   if (pumping || stopping) return;
   const settings = getSettings();
-  if (settings.queuePaused) return;
+  const mode = settings.scheduleMode || (settings.queuePaused ? 'collect' : 'auto');
+  const allowAutoAll = mode === 'auto';
+  const allowAutoP1 = mode === 'collect' && Boolean(settings.autoRunP1);
   pumping = true;
   try {
     const limit = Math.max(1, Math.min(4, settings.concurrency || 2));
     if (running.size >= limit) return;
     const perWorker = new Map();
-    for (const item of running.values()) perWorker.set(item.worker, (perWorker.get(item.worker) || 0) + 1);
+    const busyWriteWorkspaces = new Set();
+    for (const item of running.values()) {
+      perWorker.set(item.worker, (perWorker.get(item.worker) || 0) + 1);
+      if (item.writable && item.workspace) busyWriteWorkspaces.add(item.workspace);
+    }
     const queued = db.prepare(`
       SELECT * FROM tasks
       WHERE status = 'queued'
       ORDER BY priority ASC, CASE WHEN sort_order IS NULL THEN 1 ELSE 0 END ASC, sort_order ASC, created_at ASC
       LIMIT 200
     `).all();
+    if (!queued.length) return;
+    const catalog = workerCatalog({ load: workerLoad() });
     for (const row of queued) {
       if (running.size >= limit) break;
-      // 某个 Worker 满了就跳过它的任务，让后面别的 Worker 的任务先跑。
-      if ((perWorker.get(row.worker) || 0) >= workerLimits(row.worker).concurrency) continue;
-      // 原子占位，避免重复调度
+      const opts = parseTaskOptions(row.options);
+      const canRun = allowAutoAll
+        || Boolean(opts.autoResume)
+        || (allowAutoP1 && Number(row.priority || 2) <= 1);
+      if (!canRun) continue;
+
+      const parsed = rowTask(row);
+      let targetWorker = parsed.worker;
+      const reassigned = pickLateBoundWorker(parsed, opts, { perWorker, catalog });
+      if (reassigned) {
+        targetWorker = reassigned.worker;
+      }
+
+      // 冷却中或并发已满的 Worker 跳过，让后面其他可跑的任务先执行。
+      if (getWorkerCooldown(targetWorker)) continue;
+      if ((perWorker.get(targetWorker) || 0) >= workerLimits(targetWorker).concurrency) continue;
+
+      // 同工作区写操作互斥锁：同一个目录最多同时跑 1 个可写任务，只读任务不受限。
+      const candidateTask = targetWorker === parsed.worker ? parsed : { ...parsed, worker: targetWorker };
+      const writable = isWritableTask(candidateTask, settings, catalog);
+      const wsKey = writable ? taskWorkspaceKey(candidateTask, settings) : null;
+      if (writable && wsKey && busyWriteWorkspaces.has(wsKey)) continue;
+
+      // 原子占位，避免重复调度；如果临门重派了 Worker，一并写回数据库。
       const changed = db.prepare(
-        "UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'"
-      ).run(now(), row.id).changes;
+        "UPDATE tasks SET status = 'running', worker = ?, updated_at = ? WHERE id = ? AND status = 'queued'"
+      ).run(targetWorker, now(), row.id).changes;
       if (!changed) continue;
-      perWorker.set(row.worker, (perWorker.get(row.worker) || 0) + 1);
-      execute(rowTask(row));
+      if (reassigned) {
+        event(row.id, 'task/reassigned', { from: parsed.worker, to: targetWorker, reason: reassigned.reason });
+      }
+      perWorker.set(targetWorker, (perWorker.get(targetWorker) || 0) + 1);
+      if (writable && wsKey) busyWriteWorkspaces.add(wsKey);
+      execute({ ...parsed, worker: targetWorker });
     }
   } finally {
     pumping = false;
@@ -1330,9 +1475,16 @@ export function updateTask(taskId, patch = {}) {
     }
   }
   if (!Object.keys(fields).length) return task;
+  const optionPatch = {};
+  if (fields.worker !== undefined && fields.worker !== task.worker) optionPatch.workerPinned = true;
+  if (fields.outcome === 'completed' || fields.archived === 1) optionPatch.autoResume = false;
+  if (Object.keys(optionPatch).length) {
+    fields.options = JSON.stringify({ ...parseTaskOptions(task.options), ...optionPatch });
+  }
   const archiveChanged = fields.archived !== undefined && Boolean(fields.archived) !== Boolean(task.archived);
   db.prepare(`UPDATE tasks SET ${Object.keys(fields).map((key) => `${key} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
     .run(...Object.values(fields), now(), taskId);
+  if (fields.priority !== undefined && task.status === 'queued') pump();
   if (fields.outcome !== undefined) {
     event(taskId, 'task/outcome', {
       from: task.outcome || null,
@@ -1455,6 +1607,15 @@ export function startTask(taskId, { by = 'user' } = {}) {
   if (workerRunning >= workerCap) {
     throw Object.assign(new Error(`「${workerLabelOf(task.worker)}」正在执行 ${workerRunning} 个任务（并发上限 ${workerCap}），等它空出来再手动开启`), { statusCode: 409 });
   }
+  if (isWritableTask(task, settings)) {
+    const wsKey = taskWorkspaceKey(task, settings);
+    const conflict = [...running.values()].find((item) => item.writable && item.workspace === wsKey);
+    if (conflict) {
+      throw Object.assign(new Error(`工作区「${path.basename(wsKey)}」正在执行写任务「${conflict.title || '进行中任务'}」，避免同时改动冲突，请等它结束后再开启`), { statusCode: 409 });
+    }
+  }
+  // 用户显式手动开启某个 Worker 时，顺手解除其冷却限制。
+  clearWorkerCooldown(task.worker);
 
   if (task.status === 'held') {
     transaction(() => {
@@ -1499,6 +1660,8 @@ export function startTask(taskId, { by = 'user' } = {}) {
     });
   }
 
+  // 手动开启的任务打上 autoResume 标记：后续停下来等你拍板或本轮结束后你再回复，会自动继续跑，不用再次点手动开启。
+  patchTaskOptions(taskId, { autoResume: true });
   const changed = db.prepare(
     "UPDATE tasks SET status = 'running', archived = 0, archived_at = NULL, updated_at = ? WHERE id = ? AND status = 'queued'"
   ).run(now(), taskId).changes;
@@ -1537,6 +1700,7 @@ export function holdTask(taskId, { by = 'user' } = {}) {
       progress: null,
       archived: 0,
       archived_at: null,
+      options: JSON.stringify({ ...parseTaskOptions(task.options), autoResume: false }),
       ...(task.outcome === 'completed' ? { outcome: null } : {})
     });
     event(taskId, 'task/held', { from: task.status, by });
@@ -1567,10 +1731,11 @@ export function holdQueued({ by = 'user' } = {}) {
   return held.length;
 }
 
-const BATCH_ACTIONS = new Set(['completed', 'held', 'cancelled', 'queued', 'round_done']);
+const BATCH_ACTIONS = new Set(['completed', 'held', 'cancelled', 'queued', 'round_done', 'start']);
 
 /**
  * 批量修改任务状态：
+ * - start：批量立即执行（给选中项打上 autoResume 并排入执行，绕过「只收不跑」暂停；受并发/工作区写锁约束的任务自动依次接力）；
  * - completed：标为已完成并归档（支持 done / failed / cancelled / held）；
  * - held：转为只跟踪（非 running）；
  * - cancelled：停下（进行中或只跟踪）；
@@ -1640,10 +1805,33 @@ export function batchStatus(ids = [], action, { by = 'user' } = {}) {
           continue;
         }
         updated.push(updateTask(id, { outcome: null }));
+      } else if (action === 'start') {
+        if (task.status === 'running') {
+          skipped.push({ id, title: task.title, reason: '已在执行中' });
+          continue;
+        }
+        if (task.status === 'waiting_approval') {
+          skipped.push({ id, title: task.title, reason: '正在等你拍板，先处理审批' });
+          continue;
+        }
+        patchTaskOptions(id, { autoResume: true });
+        if (task.status === 'held') {
+          updated.push(releaseTask(id, { by }));
+        } else if (['done', 'failed', 'cancelled'].includes(task.status)) {
+          updated.push(retryTask(id));
+        } else {
+          // queued：直接标记 autoResume 并留给下面统一 pump()，避免超过并发上限时报错。
+          emitTask(getTask(id));
+          updated.push(getTask(id));
+        }
       }
     } catch (err) {
       skipped.push({ id, title: task.title, reason: err.message });
     }
+  }
+  if (action === 'start' && updated.length) {
+    pump();
+    bus.emit('stats/updated', stats());
   }
   return { updated, skipped, count: updated.length, skippedCount: skipped.length, stats: stats() };
 }
@@ -1864,6 +2052,7 @@ export function cancel(taskId, reason = '用户取消') {
     db.prepare("UPDATE approvals SET status = 'expired', resolved_at = ? WHERE id = ? AND status = 'pending'")
       .run(now(), task.approval_id);
   }
+  patchTaskOptions(taskId, { autoResume: false });
   const updated = finalize(taskId, 'cancelled', { result: reason }, { data: { reason } });
   if (task.approval_id) bus.emit('approval/resolved', { approval: getApproval(task.approval_id), task: updated });
   // 先把状态写成 cancelled 再中止：执行那边收尾时看到的已经是终态，不会再覆盖。

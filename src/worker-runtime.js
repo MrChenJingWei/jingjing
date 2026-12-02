@@ -248,6 +248,94 @@ export function runCommand(cmd, args = [], { cwd, signal, onOutput, timeoutMs = 
   });
 }
 
+/**
+ * 与支持 stdin/stdout 按行 JSON 协议的子进程做一次短对话（如 claude stream-json 控制请求、codex app-server）。
+ * handler({ send, done, fail, event }) 收到每条解析后的 JSON 事件；调用 done(value) 后立即清理整棵进程树。
+ */
+export function queryNdjson(cmd, args = [], { cwd, env: extraEnv = {}, timeoutMs = 10000, onStart, onEvent } = {}) {
+  const env = { ...process.env };
+  for (const [key, value] of Object.entries(extraEnv || {})) {
+    if (value === null || value === undefined) delete env[key];
+    else env[key] = String(value);
+  }
+  return new Promise((resolve, reject) => {
+    const bare = IS_WINDOWS && !/[\\/]/.test(String(cmd)) ? findCommand(cmd) : null;
+    const target = resolveSpawn(bare || cmd, args);
+    const child = spawn(target.cmd, target.args, {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: !IS_WINDOWS,
+      windowsHide: true,
+      ...target.options
+    });
+    children.add(child);
+    const forget = () => children.delete(child);
+    child.once('exit', forget);
+    child.once('error', forget);
+
+    let settled = false;
+    let buffer = '';
+    let stderr = '';
+    const cleanup = () => {
+      try { child.stdin.end(); } catch { /* ignore */ }
+      killTree(child, 'SIGTERM');
+      setTimeout(() => killTree(child, 'SIGKILL'), 800).unref?.();
+    };
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve(value);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err || '查询失败')));
+    };
+    const send = (payload) => {
+      if (settled || child.stdin.destroyed) return;
+      const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      try { child.stdin.write(`${text}\n`); } catch (err) { fail(err); }
+    };
+    const timer = setTimeout(() => fail(new Error(`命令超时（${Math.round(timeoutMs / 1000)}s）`)), timeoutMs);
+    timer.unref?.();
+
+    const handleLine = (line) => {
+      const text = line.trim();
+      if (!text || settled) return;
+      let event;
+      try { event = JSON.parse(text); } catch { return; }
+      try { onEvent?.(event, { send, done, fail }); } catch (err) { fail(err); }
+    };
+    child.stdout.on('data', (buf) => {
+      buffer += buf.toString();
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        handleLine(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+      }
+    });
+    child.stderr.on('data', (buf) => { stderr += buf.toString(); });
+    child.on('error', (err) => fail(err));
+    child.on('close', (code) => {
+      if (buffer.trim()) handleLine(buffer);
+      if (!settled) {
+        const tail = stderr.trim().slice(-300);
+        fail(new Error(`进程已退出（退出码 ${code}）${tail ? `：${tail}` : ''}`));
+      }
+    });
+    try {
+      onStart?.({ send, done, fail });
+    } catch (err) {
+      fail(err);
+    }
+  });
+}
+
 /*
  * 任务结论（outcome）：done 只代表这一轮跑完了，不代表事情做完了。
  * Worker 可以在结果里直接给 outcome，也可以让自己的 Agent 在输出最后单独写一行 [[OUTCOME]] <结论>，

@@ -30,5 +30,28 @@
       "git",
       "npm"
     ]
-  }
+  },
+  "config": [
+    {
+      "key": "model",
+      "label": "模型",
+      "type": "text",
+      "placeholder": "留空用 Codex 默认（点右侧刷新拉真实模型）",
+      "help": "传给 codex exec -m；留空使用 ~/.codex/config.toml 或 Codex 默认模型。"
+    },
+    {
+      "key": "effort",
+      "label": "推理强度",
+      "type": "select",
+      "default": "",
+      "options": [
+        { "value": "", "label": "跟随模型" },
+        { "value": "low", "label": "low" },
+        { "value": "medium", "label": "medium" },
+        { "value": "high", "label": "high" },
+        { "value": "xhigh", "label": "xhigh" }
+      ],
+      "help": "通过 -c model_reasoning_effort=... 传给 Codex；留空跟随默认。"
+    }
+  ]
 }

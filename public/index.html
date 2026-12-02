@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/style.css?v=20261201-6" />
+  <link rel="stylesheet" href="/style.css?v=20261201-9" />
   <script>
     // 首帧前定好深浅色，避免先白后黑闪一下。
     try {
@@ -146,7 +146,7 @@
           </div>
           <div class="page-actions">
             <button type="button" class="btn ghost" id="archived-tasks-btn" hidden>已归档</button>
-            <button type="button" class="btn" id="queue-toggle">暂停调度</button>
+            <button type="button" class="btn" id="queue-toggle" aria-haspopup="menu">自动运行</button>
             <button type="button" class="btn primary" id="new-task-btn">
               <svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>新建任务
             </button>
@@ -564,8 +564,8 @@
                 <div class="stat-grid" id="admin-overview"></div>
                 <section class="card">
                   <div class="card-head row">
-                    <div><h3>调度队列</h3><p>暂停后新任务只排队、不自动执行，仍可手动开启单个任务；已经在跑的任务不受影响。</p></div>
-                    <button type="button" class="btn sm" id="status-queue-toggle">暂停调度</button>
+                    <div><h3>调度模式</h3><p>支持「自动运行」「只收不跑（获取来源任务但新任务只排队）」「全部暂停（不拉来源也不自动执行）」；暂停自动执行时仍可手动开启单个任务，已在跑的任务不受影响。</p></div>
+                    <button type="button" class="btn sm" id="status-queue-toggle" aria-haspopup="menu">自动运行</button>
                   </div>
                   <p class="note" id="status-queue-info">—</p>
                 </section>
@@ -707,6 +707,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=20261201-6"></script>
+  <script type="module" src="/app.js?v=20261201-9"></script>
 </body>
 </html>

@@ -49,9 +49,11 @@
         { "value": "", "label": "跟随模型" },
         { "value": "low", "label": "low" },
         { "value": "medium", "label": "medium" },
-        { "value": "high", "label": "high" }
+        { "value": "high", "label": "high" },
+        { "value": "xhigh", "label": "xhigh" },
+        { "value": "max", "label": "max" }
       ],
-      "help": "只在模型 id 没带后缀时有用；模型名里已经有 low / medium / high 时留空。"
+      "help": "只在模型 id 没带后缀时有用；模型名里已经有 low / medium / high / xhigh / max 时留空。"
     }
   ]
 }

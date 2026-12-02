@@ -76,11 +76,11 @@ export function sourceName(key) {
  */
 export const SECTIONS = [
   {
-    id: 'attention', label: '要你处理', tone: 'warm', glyph: 'waiting_approval',
-    test: (t) => t.status === 'waiting_approval' || t.status === 'failed' || needsYou(t),
-    rank: (t) => (t.status === 'waiting_approval' ? 0 : t.status === 'failed' ? 1 : 2)
+    id: 'attention', label: '要你处理 · 排队', tileLabel: '处理/排队', tone: 'warm', glyph: 'waiting_approval',
+    test: (t) => t.status === 'waiting_approval' || t.status === 'failed' || needsYou(t) || t.status === 'queued',
+    rank: (t) => (t.status === 'waiting_approval' ? 0 : t.status === 'failed' ? 1 : t.status === 'queued' ? 3 : 2)
   },
-  { id: 'doing', label: '在做', tone: 'run', glyph: 'running', test: (t) => ['running', 'queued'].includes(t.status), rank: (t) => (t.status === 'running' ? 0 : 1) },
+  { id: 'doing', label: '在做', tone: 'run', glyph: 'running', test: (t) => t.status === 'running', rank: () => 0 },
   { id: 'held', label: '只跟踪', tone: 'muted', glyph: 'held', hint: '不执行，只看来源状态', test: (t) => t.status === 'held', foldAt: 6 },
   {
     id: 'finished', label: '本轮已结束', tileLabel: '本轮结束', tone: 'ok', glyph: 'done',

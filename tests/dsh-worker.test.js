@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { findHarness, detect, execute } from '../workers/dsh/index.js';
+import { findHarness, detect, execute, parseSchemaModels, listModels, getUsage } from '../workers/dsh/index.js';
 import { estimateTokens, extractApproval, APPROVAL_GUIDE } from '../src/worker-runtime.js';
 
 // 在 Harness 进程里跑测试时，这些变量会让 findHarness 以为「静静自己跑在 Harness 里」，
@@ -226,4 +226,66 @@ test('execute：拍板后接着做但没存下会话时，原任务和主人的�
   custom.ctx.resume = { question: '先按哪个方案改？', options: ['A', 'B'], choice: 2, answer: '两个都不要，先问产品' };
   await execute({ prompt: '修一下测试' }, custom.ctx);
   assert.match(custom.calls[0].args[2], /这样决定：两个都不要，先问产品/);
+});
+
+test('dsh 模型切换（--patch）、listModels 与 DeepSeek 余额查询 getUsage', async () => {
+  let capturedPatchContent = '';
+  let capturedPatchPath = '';
+  const { ctx } = fakeCtx({ stdout: jsonLines(dshEvents) });
+  ctx.config = { apiKey: 'sk-test', model: 'deepseek-v4-pro' };
+  const origExec = ctx.exec;
+  ctx.exec = async (cmd, args, options) => {
+    const idx = args.indexOf('--patch');
+    assert.ok(idx >= 0, '配置了 model 时必须带 --patch');
+    capturedPatchPath = args[idx + 1];
+    capturedPatchContent = fs.readFileSync(capturedPatchPath, 'utf8');
+    return origExec(cmd, args, options);
+  };
+  const out = await execute({ prompt: '修 bug' }, ctx);
+  assert.equal(out.status, 'done');
+  assert.match(capturedPatchContent, /provider: deepseek-official/);
+  assert.match(capturedPatchContent, /model: "deepseek-v4-pro"/);
+  assert.equal(fs.existsSync(capturedPatchPath), false, '执行完要清理临时 patch 文件');
+
+  const schemaOut = JSON.stringify({
+    $defs: {
+      c1: {
+        properties: {
+          models: {
+            default: [
+              { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', contextWindow: 1048576 },
+              { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', description: 'Stronger coding' }
+            ]
+          }
+        }
+      }
+    }
+  });
+  assert.equal(parseSchemaModels(schemaOut).length, 2);
+
+  const modelsRes = await listModels({ apiKey: 'sk-test', model: 'deepseek-v4-pro' }, {
+    which: () => '/usr/local/bin/dsh',
+    exec: async () => ({ code: 0, stdout: schemaOut, stderr: '' }),
+    fetch: async () => ({ ok: true, json: async () => ({ data: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }] }) })
+  });
+  assert.deepEqual(modelsRes.models.map((m) => m.id), ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner']);
+
+  const usageRes = await getUsage({ apiKey: 'sk-test' }, {
+    localStats: { localTasks: 2, localTokens: 9000 },
+    fetch: async (url, opts) => {
+      assert.equal(url, 'https://api.deepseek.com/user/balance');
+      assert.equal(opts.headers.Authorization, 'Bearer sk-test');
+      return {
+        ok: true,
+        json: async () => ({
+          is_available: true,
+          balance_infos: [{ currency: 'CNY', total_balance: '42.50', granted_balance: '10.00', topped_up_balance: '32.50' }]
+        })
+      };
+    }
+  });
+  assert.equal(usageRes.balance.currency, 'CNY');
+  assert.equal(usageRes.balance.total, '42.50');
+  assert.equal(usageRes.balance.available, true);
+  assert.equal(usageRes.stats.localTasks, 2);
 });

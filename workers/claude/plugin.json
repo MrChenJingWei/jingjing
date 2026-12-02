@@ -31,5 +31,29 @@
       "git",
       "npm"
     ]
-  }
+  },
+  "config": [
+    {
+      "key": "model",
+      "label": "模型",
+      "type": "text",
+      "placeholder": "留空用 Claude Code 默认（点右侧刷新拉真实模型）",
+      "help": "填别名（如 opus / sonnet / haiku）或完整模型 id；留空跟随本机 Claude Code 默认设置。"
+    },
+    {
+      "key": "effort",
+      "label": "推理强度",
+      "type": "select",
+      "default": "",
+      "options": [
+        { "value": "", "label": "跟随模型" },
+        { "value": "low", "label": "low" },
+        { "value": "medium", "label": "medium" },
+        { "value": "high", "label": "high" },
+        { "value": "xhigh", "label": "xhigh" },
+        { "value": "max", "label": "max" }
+      ],
+      "help": "部分模型不支持 xhigh / max，留空时跟随 Claude Code 默认。"
+    }
+  ]
 }

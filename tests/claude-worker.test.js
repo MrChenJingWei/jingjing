@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createLineParser, describeEvent, describeTool } from '../workers/claude/stream.js';
-import { execute } from '../workers/claude/index.js';
+import { execute, listModels, getUsage } from '../workers/claude/index.js';
 import { extractApproval, estimateTokens } from '../src/worker-runtime.js';
 
 const line = (event) => `${JSON.stringify(event)}\n`;
@@ -131,4 +131,86 @@ test('结果里的审批标记、错误结果和没有结果的情况', async ()
   const failed = await execute({ prompt: 'x' }, crashed.ctx);
   assert.equal(failed.status, 'failed');
   assert.match(failed.summary, /没有返回结果.*退出码 2[\s\S]*boom/);
+});
+
+test('模型与推理强度透传、运行时限流事件回传，以及 listModels / getUsage', async () => {
+  const reported = [];
+  const { ctx, calls } = fakeCtx({
+    outputs: [{
+      chunks: [
+        line({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'five_hour', utilization: 0.35, resetsAt: 1796200000, status: 'allowed' } }),
+        result('完成', { usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 200 } })
+      ]
+    }]
+  });
+  ctx.config = { model: 'opus', effort: 'high' };
+  ctx.reportUsage = (u) => reported.push(u);
+
+  const out = await execute({ prompt: '重构' }, ctx);
+  assert.equal(out.status, 'done');
+  assert.equal(out.tokens, 350);
+  assert.equal(calls[0][calls[0].indexOf('--model') + 1], 'opus');
+  assert.equal(calls[0][calls[0].indexOf('--effort') + 1], 'high');
+  assert.equal(reported.length, 1);
+  assert.equal(reported[0].rateLimits[0].rateLimitType, 'five_hour');
+
+  // listModels 通过 initialize 握手获取账号可用模型
+  const fakeQuery = async (bin, args, { onStart, onEvent }) => {
+    const sent = [];
+    let resolved;
+    const send = (msg) => {
+      sent.push(msg);
+      if (msg.request?.subtype === 'initialize') {
+        onEvent({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: msg.request_id,
+            response: {
+              models: [
+                { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', description: 'Complex tasks', supportedEffortLevels: ['low', 'medium', 'high', 'max'] },
+                { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', supportedEffortLevels: ['low', 'medium', 'high'] }
+              ],
+              account: { subscriptionType: 'Claude Pro' }
+            }
+          }
+        }, { send, done: (v) => { resolved = v; }, fail: (e) => { throw e; } });
+      } else if (msg.request?.subtype === 'get_usage') {
+        onEvent({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: msg.request_id,
+            response: {
+              subscription_type: 'pro',
+              rate_limits_available: true,
+              rate_limits: null,
+              behaviors: { day: { request_count: 12 }, week: { request_count: 180, session_count: 6 } }
+            }
+          }
+        }, { send, done: (v) => { resolved = v; }, fail: (e) => { throw e; } });
+      }
+    };
+    onStart({ send, done: (v) => { resolved = v; }, fail: (e) => { throw e; } });
+    return resolved;
+  };
+
+  const modelsRes = await listModels({ model: 'opus' }, { which: () => '/fake/claude', queryNdjson: fakeQuery });
+  assert.equal(modelsRes.models.length, 2);
+  assert.equal(modelsRes.models[0].id, 'opus');
+  assert.deepEqual(modelsRes.models[0].efforts, ['low', 'medium', 'high', 'max']);
+  assert.equal(modelsRes.plan, 'Claude Pro');
+
+  const usageRes = await getUsage({}, {
+    which: () => '/fake/claude',
+    queryNdjson: fakeQuery,
+    home: '/nonexistent-home-dir',
+    lastRuntimeUsage: reported[0],
+    localStats: { localTasks: 3, localTokens: 5000, localCostUsd: 0.45 }
+  });
+  assert.equal(usageRes.plan, 'Claude Pro');
+  assert.equal(usageRes.windows.length, 1);
+  assert.equal(usageRes.windows[0].remainingPct, 65);
+  assert.equal(usageRes.stats.weekRequests, 180);
+  assert.equal(usageRes.stats.localTasks, 3);
 });

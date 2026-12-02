@@ -107,6 +107,11 @@ function namedHit(worker, text) {
   return aliasHit(worker, text) || Boolean(keywordRe(worker)?.test(text));
 }
 
+export function isCoolingDown(worker, nowMs = Date.now()) {
+  const until = Number(worker?.cooldown?.until || 0);
+  return Number.isFinite(until) && until > nowMs;
+}
+
 /**
  * 一个 Worker 现在有多忙：在跑 + 排队的，除上它自己的并发上限（0 表示闲着）。
  * 负载由调度器算好放在 worker.load 上；没有负载数据时一律算 0，老调用方和单测不受影响。
@@ -144,10 +149,16 @@ function loadText(worker) {
   return parts.length ? parts.join('、') : '空闲';
 }
 
-/** 负载参与了选择时才说一句「X 正忙，这次交给更空的」；没负载数据就没有更忙的候选，自然不多话。 */
+/** 负载或限流冷却参与了选择时才说一句「X 正忙/冷却中，这次交给更空的」。 */
 function loadNote(candidates, picked) {
+  const cooling = candidates
+    .filter((w) => w.id !== picked.id && isCoolingDown(w) && !isCoolingDown(picked) && idlePreference(w, picked) < 0)
+    .sort((a, b) => idlePreference(a, b))[0];
+  if (cooling) {
+    return `（「${cooling.label || cooling.id}」正在额度冷却，这次改交给「${picked.label || picked.id}」）`;
+  }
   const busy = candidates
-    .filter((w) => w.id !== picked.id && loadOf(w) > loadOf(picked) && idlePreference(w, picked) < 0)
+    .filter((w) => w.id !== picked.id && !isCoolingDown(w) && loadOf(w) > loadOf(picked) && idlePreference(w, picked) < 0)
     .sort((a, b) => loadOf(b) - loadOf(a) || idlePreference(a, b))[0];
   if (!busy) return '';
   const target = loadOf(picked) === 0 ? '空闲的' : '更空的';
@@ -155,11 +166,12 @@ function loadNote(candidates, picked) {
 }
 
 /**
- * 谁空谁上：先比负载（在跑 + 排队，按各自的并发上限归一）；
+ * 谁空谁上：先避开限流冷却中的 Worker，再比负载（在跑 + 排队，按各自的并发上限归一）；
  * 一样空时按设置页从上到下的顺序（order）优先；没有顺序信息时再按开销、内置、最久没接活和 id 兜底。
  */
 function byPreference(a, b) {
-  return loadOf(a) - loadOf(b)
+  return Number(isCoolingDown(a)) - Number(isCoolingDown(b))
+    || loadOf(a) - loadOf(b)
     || orderDiff(a, b)
     || (a.cost ?? 3) - (b.cost ?? 3)
     || Number(b.source === 'builtin') - Number(a.source === 'builtin')

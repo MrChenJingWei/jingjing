@@ -60,6 +60,10 @@ export const DEFAULT_SETTINGS = {
     embedding: { enabled: false, model: '' }
   },
   queuePaused: false,
+  // 调度模式：auto（获取来源任务并自动执行）/ collect（获取来源任务，新任务只排队）/ paused（不获取来源任务也不自动执行）
+  scheduleMode: 'auto',
+  // 「只收不跑」模式下是否允许 P1（紧急）任务自动直通执行
+  autoRunP1: false,
   persona: '平静、具体、不奉承，像一个可靠的同事。',
   // 静静的心智：记住聊过的事、有心情、认得人、每天反思一次。
   mind: {
@@ -90,6 +94,24 @@ export function normalizeProvider(value) {
   if (value === 'ollama') return 'ollama';
   if (value === 'openai' || value === 'deepseek') return 'openai';
   return 'demo';
+}
+
+export const SCHEDULE_MODES = ['auto', 'collect', 'paused'];
+
+/** 统一换算当前调度模式：兼容旧版只有 queuePaused 布尔值的配置。 */
+export function normalizeScheduleMode(settingsOrMode, { queuePaused } = {}) {
+  if (typeof settingsOrMode === 'string') {
+    if (SCHEDULE_MODES.includes(settingsOrMode)) return settingsOrMode;
+    return queuePaused ? 'collect' : 'auto';
+  }
+  const s = settingsOrMode && typeof settingsOrMode === 'object' ? settingsOrMode : {};
+  const raw = s.scheduleMode;
+  const paused = queuePaused !== undefined ? Boolean(queuePaused) : Boolean(s.queuePaused);
+  if (SCHEDULE_MODES.includes(raw)) {
+    if (raw === 'auto' && paused) return 'collect';
+    return raw;
+  }
+  return paused ? 'collect' : 'auto';
 }
 
 export function normalizeWorkspaces(settings) {

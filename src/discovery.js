@@ -641,6 +641,8 @@ async function processFresh(id, plugin, fresh, verb, override = null) {
         continue;
       }
     }
+    const workerCandidates = !forcedWorker && flowCandidates.length > 1 ? flowCandidates.map((w) => w.id) : null;
+    const workerPinned = Boolean(forcedWorker || matchedRule || (flowCandidates.length === 1) || !workerCandidates);
     const task = scheduler.createTask({
       title: decision.title || item.title,
       prompt,
@@ -657,7 +659,8 @@ async function processFresh(id, plugin, fresh, verb, override = null) {
       replyTo: canReply ? item.replyTo : null,
       hold: routing?.hold || null,
       sourceLink: sourceLinkFor(id, plugin, item),
-      requester
+      requester,
+      options: workerCandidates ? { workerPinned: false, workerCandidates } : { workerPinned }
     });
     recordItem(id, item, 'task', task.id, decision.reason || '需要处理');
     if (injected.length) knowledge.recordInjection(task.id, injected, scope?.key);
@@ -770,7 +773,12 @@ export async function runPlugin(id, { force = false, override = null } = {}) {
  * 处理一次入站 Webhook：插件把请求转成条目后立即回应发送方，判断和建任务在后台做。
  * 模型判断可能要十几秒，很多发送方等不了这么久就会重发。
  */
+function isSourcesPaused() {
+  return getSettings().scheduleMode === 'paused';
+}
+
 export async function receiveWebhook(plugin, { payload, headers, rawBody, query, method }) {
+  if (isSourcesPaused()) return { ok: true, accepted: 0, paused: true };
   const id = plugin.instanceId;
   const result = await withTimeout(() => plugin.module.webhook(payload, {
     headers,
@@ -867,6 +875,7 @@ export async function pluginFilterFields(id, overrideConfig = {}, item = null) {
 }
 
 export async function runAll({ force = false } = {}) {
+  if (!force && isSourcesPaused()) return [];
   const results = [];
   for (const plugin of plugins.listPlugins()) {
     if (!plugin.enabled) continue;
@@ -933,7 +942,7 @@ function cancelRestart(id, { reset = true } = {}) {
 /** 长连接断了或连不上：按退避时间安排自动重连。插件被停用、删除或服务在退出时不重连。 */
 function scheduleRestart(id, reason) {
   const plugin = plugins.getPlugin(id);
-  if (shuttingDown || !plugin?.enabled || plugin.manifest.type !== 'stream') return;
+  if (shuttingDown || isSourcesPaused() || !plugin?.enabled || plugin.manifest.type !== 'stream') return;
   const state = restarts.get(id) || { attempts: 0, timer: null };
   if (state.timer) return;
   const delay = Math.min(limits.restartBaseMs * 2 ** state.attempts, limits.restartMaxMs);
@@ -976,6 +985,13 @@ export async function stopLifecycle(id, { mark = true } = {}) {
 export async function startLifecycle(id) {
   const plugin = plugins.getPlugin(id);
   if (!plugin || !plugin.enabled || plugin.manifest.type !== 'stream') return null;
+  if (isSourcesPaused()) {
+    cancelRestart(id);
+    await stopLifecycleEntry(id);
+    plugins.markPluginStatus(id, { status: 'idle', summary: '调度已全部暂停' });
+    emitPluginStatus(id);
+    return { running: false, paused: true };
+  }
   await stopLifecycleEntry(id);
   const entry = { stop: null, live: true, startedAt: Date.now() };
   lifecycles.set(id, entry);
@@ -1067,9 +1083,18 @@ export async function startLifecycles() {
   await Promise.allSettled(ids.map((id) => startLifecycle(id)));
 }
 
-export async function stopLifecycles() {
+export async function stopLifecycles({ summary = null } = {}) {
   for (const id of [...restarts.keys()]) cancelRestart(id);
-  await Promise.allSettled([...lifecycles.keys()].map((id) => stopLifecycleEntry(id)));
+  const activeIds = [...lifecycles.keys()];
+  await Promise.allSettled(activeIds.map((id) => stopLifecycleEntry(id)));
+  if (summary) {
+    for (const plugin of plugins.listPlugins()) {
+      if (plugin.enabled && plugin.type === 'stream') {
+        plugins.markPluginStatus(plugin.id, { status: 'idle', summary });
+        emitPluginStatus(plugin.id);
+      }
+    }
+  }
 }
 
 /* ------------------------------ 来源状态同步 ------------------------------ */
@@ -1160,7 +1185,7 @@ export async function syncLinks(id, rows) {
 
 /** 一轮同步：找出到期的绑定，按来源分组、每组最多一批。 */
 export async function syncDue() {
-  if (syncing || shuttingDown) return { skipped: 'busy' };
+  if (syncing || shuttingDown || isSourcesPaused()) return { skipped: isSourcesPaused() ? 'paused' : 'busy' };
   syncing = true;
   const summary = {};
   try {

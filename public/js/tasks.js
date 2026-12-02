@@ -31,7 +31,37 @@ const OUTCOME_OPTIONS = [
   ['blocked', '等你决定']
 ];
 
-const isQueuePaused = () => Boolean(state.stats?.paused ?? state.settings?.queuePaused);
+export const SCHEDULE_MODE_META = {
+  auto: {
+    label: '自动运行',
+    icon: 'play',
+    shortDesc: '获取来源任务并自动执行',
+    summary: '自动运行（获取来源任务并自动执行）',
+    toast: '已切为「自动运行」：获取来源任务并自动执行。'
+  },
+  collect: {
+    label: '只收不跑',
+    icon: 'pause',
+    shortDesc: '获取来源任务，新任务只排队',
+    summary: '只收不跑（获取来源任务，新任务只排队，可手动开启）',
+    toast: '已切为「只收不跑」：照常从来源获取任务，新任务只排队，可手动开启单个任务。'
+  },
+  paused: {
+    label: '全部暂停',
+    icon: 'stop',
+    shortDesc: '不获取来源任务，也不自动执行',
+    summary: '全部暂停（不获取来源任务，也不自动执行）',
+    toast: '已切为「全部暂停」：不再从来源获取新任务，也不自动执行；已在运行的任务不受影响。'
+  }
+};
+
+export function currentScheduleMode() {
+  const raw = state.stats?.scheduleMode || state.settings?.scheduleMode;
+  if (raw && SCHEDULE_MODE_META[raw]) return raw;
+  return Boolean(state.stats?.paused ?? state.settings?.queuePaused) ? 'collect' : 'auto';
+}
+
+const isQueuePaused = () => currentScheduleMode() !== 'auto';
 
 /** done 只表示这轮跑完了；到底算不算完成，看 outcome。 */
 export function statusPill(status, outcome = null) {
@@ -423,6 +453,7 @@ const batchSelected = new Set();
 let lastBatchAnchor = null;
 
 const BATCH_ACTION_LABEL = {
+  start: '立即执行',
   completed: '已完成（归档）',
   held: '只跟踪',
   cancelled: '停下了',
@@ -475,6 +506,7 @@ function renderBatchControls() {
       ${count && !allVisibleSelected ? '<button type="button" class="link-btn batch-link" data-batch-select="none">清空</button>' : ''}
     </div>
     <div class="batch-actions">
+      <button type="button" class="btn xs" data-batch-action="start" ${count ? '' : 'disabled'} title="立即启动选中的任务（绕过只收不跑，后续回复也会自动继续）">${icon('play', 'sm')}立即执行</button>
       <button type="button" class="btn xs primary" data-batch-action="completed" ${count ? '' : 'disabled'} title="把选中的任务标为已完成并归档">${icon('check', 'sm')}已完成</button>
       <button type="button" class="btn xs" data-action="batch-status-menu" ${count ? '' : 'disabled'} aria-haspopup="menu">改状态${icon('down', 'sm')}</button>
     </div>`;
@@ -677,7 +709,7 @@ function groupHead(by, group, folded) {
   const lead = group.glyph ? `<span class="sdot" data-s="${esc(group.glyph)}"></span>`
     : group.badge ? `<i class="tsec-badge">${esc(group.badge)}</i>`
       : group.dot ? `<i class="tsec-dot" data-c="${esc(group.dot)}"></i>` : '';
-  const queued = !batchMode && by === 'status' && group.key === 'doing' ? (state.tasks || []).filter((t) => t.status === 'queued').length : 0;
+  const queued = !batchMode && by === 'status' && group.key === 'attention' ? (state.tasks || []).filter((t) => t.status === 'queued').length : 0;
   const focused = state.taskFocus[by]?.key === group.key;
   const allSectionChecked = batchMode && group.list.length > 0 && group.list.every((t) => batchSelected.has(t.id));
   return `
@@ -739,13 +771,20 @@ export function renderTaskList() {
   box.innerHTML = tiles + (classify.grouped() ? classify.renderGrouped(tasks, taskRow) : renderGroups(tasks));
 }
 
-let lastPausedState = null;
+let lastScheduleMode = null;
 
 function renderQueueInfo() {
   const counts = state.stats?.counts || {};
-  const paused = isQueuePaused();
+  const mode = currentScheduleMode();
+  const autoRunP1 = Boolean(state.stats?.autoRunP1 ?? state.settings?.autoRunP1);
+  const meta = SCHEDULE_MODE_META[mode] || SCHEDULE_MODE_META.auto;
+  const paused = mode !== 'auto';
   const parts = [
-    paused ? '调度已暂停（可手动开启单个任务）' : '调度运行中',
+    mode === 'auto'
+      ? '调度运行中'
+      : mode === 'collect'
+        ? (autoRunP1 ? '只收不跑（P1 紧急自动跑，其余可手动开启）' : '只收不跑（新任务只排队，可手动开启）')
+        : '已全部暂停（不拉来源，不自动执行）',
     ...(counts.running ? [`${counts.running} 个正在做`] : []),
     ...(state.stats?.doneToday ? [`今天做完 ${state.stats.doneToday} 个`] : [])
   ];
@@ -759,7 +798,7 @@ function renderQueueInfo() {
   }
   // 状态页的那一行保留完整计数：那里没有分段列表。
   const full = [
-    paused ? '调度已暂停，新任务只排队（可手动开启）' : '调度运行中',
+    meta.summary,
     `排队 ${counts.queued ?? 0}`,
     `执行中 ${counts.running ?? 0}`,
     ...(counts.held ? [`只跟踪 ${counts.held}`] : []),
@@ -769,14 +808,16 @@ function renderQueueInfo() {
   for (const id of ['#queue-toggle', '#status-queue-toggle']) {
     const btn = $(id);
     if (!btn) continue;
-    btn.innerHTML = paused ? `${icon('play', 'sm')}恢复调度` : `${icon('pause', 'sm')}暂停调度`;
+    btn.innerHTML = `${icon(meta.icon, 'sm')}${esc(meta.label)}${icon('down', 'sm')}`;
+    btn.title = `${meta.summary}（点击切换调度模式）`;
     btn.classList.toggle('warm', paused);
+    btn.dataset.scheduleMode = mode;
   }
   const statusInfo = $('#status-queue-info');
   if (statusInfo) statusInfo.textContent = full.join(' · ');
-  // 调度暂停 / 恢复变化时，刷新任务列表和当前详情的「手动开启」按钮。
-  if (lastPausedState !== null && lastPausedState !== paused) {
-    lastPausedState = paused;
+  // 调度模式变化时，刷新任务列表和当前详情的「手动开启」按钮。
+  if (lastScheduleMode !== null && lastScheduleMode !== mode) {
+    lastScheduleMode = mode;
     if (state.view === 'tasks') renderTaskList();
     if (state.selectedTaskId && state.view === 'tasks' && isWide()) {
       const cached = detailCache.get(state.selectedTaskId);
@@ -787,21 +828,54 @@ function renderQueueInfo() {
       if (cached) renderDetail(cached, 'drawer');
     }
   } else {
-    lastPausedState = paused;
+    lastScheduleMode = mode;
   }
 }
 
-export async function toggleQueue() {
-  const paused = isQueuePaused();
+export async function setScheduleMode(mode) {
+  if (!SCHEDULE_MODE_META[mode]) return;
   try {
-    const data = await api('/api/admin/queue', { method: 'POST', body: { paused: !paused } });
-    state.stats = { ...state.stats, ...data.stats, paused: data.paused };
-    if (state.settings) state.settings.queuePaused = data.paused;
+    const data = await api('/api/admin/queue', { method: 'POST', body: { mode } });
+    state.stats = { ...state.stats, ...data.stats, scheduleMode: data.mode, paused: data.paused, sourcesPaused: data.sourcesPaused };
+    if (state.settings) {
+      state.settings.scheduleMode = data.mode;
+      state.settings.queuePaused = data.paused;
+    }
     changed('stats');
-    toast(data.paused ? '调度已暂停，新任务只会排队；需要时可手动开启单个任务。' : '调度已恢复。');
+    toast(SCHEDULE_MODE_META[data.mode]?.toast || '调度模式已切换。', 3600);
   } catch (err) {
     toast(err.message);
   }
+}
+
+export async function setAutoRunP1(enabled) {
+  try {
+    const data = await api('/api/admin/queue', { method: 'POST', body: { autoRunP1: Boolean(enabled) } });
+    state.stats = { ...state.stats, ...data.stats, autoRunP1: data.autoRunP1 };
+    if (state.settings) state.settings.autoRunP1 = data.autoRunP1;
+    changed('stats');
+    toast(data.autoRunP1 ? '已开启：「只收不跑」模式下 P1 紧急任务将自动执行。' : '已关闭：P1 任务在「只收不跑」模式下也需手动开启。', 3600);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+export function openScheduleMenu(anchor) {
+  const mode = currentScheduleMode();
+  const autoRunP1 = Boolean(state.stats?.autoRunP1 ?? state.settings?.autoRunP1);
+  openMenu(anchor, [
+    { heading: '调度模式' },
+    { label: '自动运行', hint: '获取来源任务并自动执行', icon: 'play', checked: mode === 'auto', onSelect: () => mode !== 'auto' && setScheduleMode('auto') },
+    { label: '只收不跑', hint: '获取来源任务，新任务只排队', icon: 'pause', checked: mode === 'collect', onSelect: () => mode !== 'collect' && setScheduleMode('collect') },
+    { label: '全部暂停', hint: '不获取来源任务，也不自动执行', icon: 'stop', checked: mode === 'paused', onSelect: () => mode !== 'paused' && setScheduleMode('paused') },
+    'divider',
+    { label: '只收不跑时自动跑 P1', hint: '紧急任务直接执行，P2 及以下排队', icon: 'play', checked: autoRunP1, onSelect: () => setAutoRunP1(!autoRunP1) }
+  ]);
+}
+
+export async function toggleQueue() {
+  const mode = currentScheduleMode();
+  await setScheduleMode(mode === 'auto' ? 'collect' : 'auto');
 }
 
 /** 进入任务页：拉一次最新列表；桌面上没选中时自动选第一件要处理的事。 */
@@ -2339,8 +2413,8 @@ $('#task-search')?.addEventListener('input', (event) => {
 });
 
 $('#new-task-btn')?.addEventListener('click', newTask);
-$('#queue-toggle')?.addEventListener('click', toggleQueue);
-$('#status-queue-toggle')?.addEventListener('click', toggleQueue);
+$('#queue-toggle')?.addEventListener('click', (event) => openScheduleMenu(event.currentTarget));
+$('#status-queue-toggle')?.addEventListener('click', (event) => openScheduleMenu(event.currentTarget));
 $('#archived-tasks-btn')?.addEventListener('click', openArchivedDialog);
 
 on('tasks', () => { if (state.view === 'tasks') renderTaskList(); });

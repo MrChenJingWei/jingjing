@@ -27,6 +27,7 @@ export const EVENT_LABEL = {
   'task/started': '开始执行',
   'task/progress': '进度',
   'task/waiting_approval': '等待你拍板',
+  'task/reassigned': '空闲改派',
   'approval/resolved': '你已拍板',
   'task/retry': '失败重试',
   'task/done': '完成',

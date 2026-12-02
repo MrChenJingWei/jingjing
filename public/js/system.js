@@ -25,12 +25,14 @@ function renderOverview() {
   const box = $('#admin-overview');
   if (!o || !box) return;
   const stats = state.stats || o.stats || {};
-  const paused = Boolean(stats.paused ?? o.settings?.queuePaused);
+  const mode = stats.scheduleMode || o.settings?.scheduleMode || ((stats.paused ?? o.settings?.queuePaused) ? 'collect' : 'auto');
+  const paused = mode !== 'auto';
+  const modeLabel = mode === 'paused' ? '已全部暂停' : mode === 'collect' ? '只收不跑 · 队列积压' : '进行中的任务';
   const plugins = o.plugins || [];
   const workers = Object.values(o.workers || {});
   box.innerHTML = `
     <div class="stat"><div class="stat-value">${formatUptime(o.uptime)}</div><div class="stat-label">运行时长 · v${esc(o.version || '')}</div></div>
-    <div class="stat ${paused ? 'warm' : 'accent'}"><div class="stat-value">${stats.active ?? 0}</div><div class="stat-label">${paused ? '已暂停 · 队列积压' : '进行中的任务'}</div></div>
+    <div class="stat ${paused ? 'warm' : 'accent'}"><div class="stat-value">${stats.active ?? 0}</div><div class="stat-label">${modeLabel}</div></div>
     <div class="stat"><div class="stat-value">${stats.doneToday ?? 0}</div><div class="stat-label">今日完成</div></div>
     <div class="stat"><div class="stat-value">${tokensText(stats.tokens)}</div><div class="stat-label">累计 tokens</div></div>
     <div class="stat"><div class="stat-value">${stats.memories ?? 0}</div><div class="stat-label">条记忆</div></div>

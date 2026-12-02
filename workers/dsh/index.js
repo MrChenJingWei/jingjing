@@ -61,6 +61,138 @@ export function detect(config, { which } = {}) {
   return { available: true, detail: harness.detail };
 }
 
+/* ----------------------------- 模型与用量查询 ----------------------------- */
+
+/** 从 `dsh --dump-config-schema` 的 JSON Schema 里提取内置模型目录。 */
+export function parseSchemaModels(stdout = '') {
+  let schema;
+  try { schema = JSON.parse(String(stdout || '')); } catch { return []; }
+  const out = [];
+  const seen = new Set();
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node.models?.default)) {
+      for (const item of node.models.default) {
+        if (!item || typeof item !== 'object' || !item.id) continue;
+        const id = String(item.id).trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          id,
+          label: String(item.name || id),
+          description: String(item.description || ''),
+          contextWindow: Number(item.contextWindow) || undefined
+        });
+      }
+    }
+    for (const value of Object.values(node)) walk(value);
+  };
+  walk(schema);
+  return out;
+}
+
+/** 获取 DeepSeek Harness 可用模型：优先读取 Harness 内置模型目录，并用 DeepSeek API 校验补充。 */
+export async function listModels(config, ctx = {}) {
+  const harness = findHarness({ which: ctx.which });
+  const models = [];
+  const seen = new Set();
+  const add = (m) => {
+    const id = String(m?.id || '').trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    models.push({
+      id,
+      label: String(m.label || m.name || id),
+      description: String(m.description || ''),
+      contextWindow: Number(m.contextWindow) || undefined
+    });
+  };
+  const sources = [];
+  if (harness && ctx.exec) {
+    try {
+      const res = await ctx.exec(harness.cmd, [...harness.args, 'headless', '--dump-config-schema'], {
+        env: { ...harness.env, DSH_PROFILE_DIR: null, DSH_SESSION_ID: null, DSH_WEB_URL: null },
+        timeoutMs: 15000
+      });
+      const fromSchema = parseSchemaModels(res.stdout);
+      if (fromSchema.length) {
+        fromSchema.forEach(add);
+        sources.push('dsh schema');
+      }
+    } catch { /* 继续尝试 DeepSeek API */ }
+  }
+  const apiKey = String(config?.apiKey || process.env.DEEPSEEK_API_KEY || '').trim();
+  const fetchFn = ctx.fetch || globalThis.fetch;
+  if (apiKey && typeof fetchFn === 'function') {
+    try {
+      const res = await fetchFn('https://api.deepseek.com/models', {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(8000)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const list = Array.isArray(data?.data) ? data.data : [];
+        for (const item of list) {
+          if (item?.id) add({ id: item.id, label: item.id });
+        }
+        if (list.length) sources.push('deepseek api');
+      }
+    } catch { /* 网络失败时保留 schema 模型列表 */ }
+  }
+  if (!models.length) throw new Error('未能获取到 DeepSeek Harness 可用模型（请检查 Harness 安装或 API Key）');
+  return {
+    models,
+    current: String(config?.model || '').trim(),
+    source: sources.join(' + ') || 'dsh'
+  };
+}
+
+/** 通过 DeepSeek 官方余额接口查询账户实时余额与可用状态。 */
+export async function getUsage(config, ctx = {}) {
+  const apiKey = String(config?.apiKey || process.env.DEEPSEEK_API_KEY || '').trim();
+  if (!apiKey) throw new Error('还没有 DeepSeek API Key，请先在 Worker 配置里填写');
+  const fetchFn = ctx.fetch || globalThis.fetch;
+  const res = await fetchFn('https://api.deepseek.com/user/balance', {
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`DeepSeek 余额接口返回 ${res.status}${body ? `：${body.slice(0, 160)}` : ''}`);
+  }
+  const data = await res.json();
+  const infos = Array.isArray(data?.balance_infos) ? data.balance_infos : [];
+  const primary = infos.find((item) => item?.currency === 'CNY') || infos[0] || null;
+  const balance = primary ? {
+    available: Boolean(data?.is_available),
+    currency: String(primary.currency || 'CNY'),
+    total: String(primary.total_balance ?? '0'),
+    granted: String(primary.granted_balance ?? '0'),
+    toppedUp: String(primary.topped_up_balance ?? '0'),
+    all: infos.map((item) => ({
+      currency: String(item.currency || ''),
+      total: String(item.total_balance ?? '0'),
+      granted: String(item.granted_balance ?? '0'),
+      toppedUp: String(item.topped_up_balance ?? '0')
+    }))
+  } : null;
+  return {
+    plan: 'DeepSeek API',
+    balance,
+    windows: [],
+    stats: ctx.localStats || null,
+    note: data?.is_available === false ? '账户余额不足，请先充值' : '',
+    updatedAt: Date.now()
+  };
+}
+
+function writeModelPatch(model) {
+  const file = path.join(os.tmpdir(), `jj-dsh-model-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.yml`);
+  const content = `- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: ${JSON.stringify(model)}\n`;
+  fs.writeFileSync(file, content, 'utf8');
+  return file;
+}
+
 export async function execute(task, ctx) {
   const harness = findHarness({ which: ctx.which });
   if (!harness) {
@@ -158,20 +290,37 @@ export async function execute(task, ctx) {
     }
   };
 
-  const result = await ctx.exec(harness.cmd, [...harness.args, 'headless', '--json', ...(resumeSession ? ['--session-id', resumeSession] : []), prompt], {
-    cwd: ctx.workspace,
-    env,
-    onOutput: (chunk) => {
-      streamedBytes += chunk.length;
-      line += chunk;
-      let index;
-      while ((index = line.indexOf('\n')) !== -1) {
-        const current = line.slice(0, index).trim();
-        line = line.slice(index + 1);
-        if (current) handle(current);
+  const model = String(ctx.config?.model || '').trim();
+  const patchFile = model ? writeModelPatch(model) : null;
+  let result;
+  try {
+    const cliArgs = [
+      ...harness.args,
+      'headless',
+      ...(patchFile ? ['--patch', patchFile] : []),
+      '--json',
+      ...(resumeSession ? ['--session-id', resumeSession] : []),
+      prompt
+    ];
+    result = await ctx.exec(harness.cmd, cliArgs, {
+      cwd: ctx.workspace,
+      env,
+      onOutput: (chunk) => {
+        streamedBytes += chunk.length;
+        line += chunk;
+        let index;
+        while ((index = line.indexOf('\n')) !== -1) {
+          const current = line.slice(0, index).trim();
+          line = line.slice(index + 1);
+          if (current) handle(current);
+        }
       }
+    });
+  } finally {
+    if (patchFile) {
+      try { fs.unlinkSync(patchFile); } catch { /* ignore */ }
     }
-  });
+  }
 
   // 没走 onOutput 的实现（或者最后一行没有换行）也要能解析。
   if (line.trim()) { handle(line.trim()); line = ''; }
@@ -193,7 +342,12 @@ export async function execute(task, ctx) {
   const text = stdoutText || String(result.stderr || '').replace(/\x1b\[[0-9;]*m/g, '').trim();
 
   if (result.error === 'aborted') return { status: 'cancelled', summary: '任务已停止。' };
-  if (result.code !== 0) return { status: 'failed', summary: `DeepSeek Harness 退出码 ${result.code}。\n${text.slice(-1200)}` };
+  if (result.code !== 0) {
+    if (/insufficient.?balance|402|余额不足|rate.?limit|quota/i.test(text)) {
+      ctx.reportUsage?.({ rateLimited: true, limitMessage: text.slice(-240), updatedAt: Date.now() });
+    }
+    return { status: 'failed', summary: `DeepSeek Harness 退出码 ${result.code}。\n${text.slice(-1200)}` };
+  }
   // 缺 Key 之类的启动错误也会以退出码 0 结束，只能从输出里认出来。
   const fatal = String(result.stderr || '').match(/^dsh: ([A-Z_]+): .*$/m);
   if (!rawStdout.trim() && fatal) {

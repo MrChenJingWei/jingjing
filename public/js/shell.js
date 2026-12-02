@@ -2,7 +2,7 @@
 import { $, $$, state, on, esc, api, toast, isTyping, approvalFor, timeAgo, taskSeen, markTaskSeen } from './core.js';
 import { icon, anyDialogOpen, catMark, openMenu } from './ui.js';
 import { renderChat } from './chat.js';
-import { enterTasks, openTask, closeDrawer, toggleQueue } from './tasks.js';
+import { enterTasks, openTask, closeDrawer, currentScheduleMode, setScheduleMode, setAutoRunP1 } from './tasks.js';
 import { enterMemory } from './memory.js';
 import { enterSettings, leaveSettingsOk, settingsHasAttention } from './settings.js';
 
@@ -170,14 +170,15 @@ function idleHtml({ compact = false } = {}) {
 export function renderLiveStatus() {
   const chip = $('#live-status');
   if (!chip) return;
-  const paused = Boolean(state.stats?.paused ?? state.settings?.queuePaused);
+  const schedMode = currentScheduleMode();
   const running = state.tasks.filter((t) => t.status === 'running').length;
   const queued = state.tasks.filter((t) => t.status === 'queued').length;
   let mode;
   let text;
   if (state.connected === false) { mode = 'offline'; text = '重连中…'; }
   else if (state.connected !== true) { mode = 'connecting'; text = '连接中…'; }
-  else if (paused) { mode = 'paused'; text = queued ? `调度已暂停 · ${queued} 件在等` : '调度已暂停'; }
+  else if (schedMode === 'paused') { mode = 'paused'; text = queued ? `已全部暂停 · ${queued} 件在等` : '已全部暂停'; }
+  else if (schedMode === 'collect') { mode = 'paused'; text = queued ? `只收不跑 · ${queued} 件在等` : '只收不跑'; }
   else if (running) { mode = 'busy'; text = `正在做 ${running} 件${queued ? ` · 排队 ${queued}` : ''}`; }
   else if (queued) { mode = 'busy'; text = `马上开始 · 排队 ${queued}`; }
   else { mode = 'idle'; text = '在线 · 待命'; }
@@ -197,12 +198,18 @@ $('#activity')?.addEventListener('click', (event) => {
   if (event.target.closest('[data-act-seen]') && markTaskSeen(...unseenHandled().map((t) => t.id))) renderActivity();
 });
 $('#live-status')?.addEventListener('click', (event) => {
-  const paused = Boolean(state.stats?.paused ?? state.settings?.queuePaused);
+  const schedMode = currentScheduleMode();
+  const autoRunP1 = Boolean(state.stats?.autoRunP1 ?? state.settings?.autoRunP1);
   const running = state.tasks.filter((t) => t.status === 'running').length;
   openMenu(event.currentTarget, [
     { heading: state.connected ? '已连上主机' : '和主机断开了' },
     running ? { label: `看看正在做的 ${running} 件`, icon: 'activity', onSelect: () => switchView('tasks') } : null,
-    { label: paused ? '恢复调度' : '暂停调度（新任务只排队）', icon: paused ? 'play' : 'pause', onSelect: () => toggleQueue() },
+    { heading: '调度模式' },
+    { label: '自动运行', hint: '获取来源并自动执行', icon: 'play', checked: schedMode === 'auto', onSelect: () => schedMode !== 'auto' && setScheduleMode('auto') },
+    { label: '只收不跑', hint: '获取来源，新任务只排队', icon: 'pause', checked: schedMode === 'collect', onSelect: () => schedMode !== 'collect' && setScheduleMode('collect') },
+    { label: '全部暂停', hint: '不获取来源也不自动执行', icon: 'stop', checked: schedMode === 'paused', onSelect: () => schedMode !== 'paused' && setScheduleMode('paused') },
+    { label: '只收不跑时自动跑 P1', icon: 'play', checked: autoRunP1, onSelect: () => setAutoRunP1(!autoRunP1) },
+    'divider',
     { label: '重新连接', icon: 'refresh', onSelect: () => location.reload() },
     canInstall() ? 'divider' : null,
     canInstall() ? { label: '安装到这台设备', icon: 'download', onSelect: () => promptInstall() } : null

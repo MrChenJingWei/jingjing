@@ -3269,3 +3269,55 @@ html[data-theme="dark"] .live-cat:hover, html[data-theme="dark"] .live-cat.is-op
 .tcheck .i { width: 12px; height: 12px; stroke-width: 2.6; }
 .task-list.is-batch .trow { cursor: pointer; user-select: none; }
 .trow.is-checked { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent); }
+
+/* Worker 行内快捷模型切换与实时用量/限额 */
+.wmeta {
+  display: flex; flex-direction: column; gap: 6px;
+  margin-top: 7px; padding-top: 7px;
+  border-top: 1px dashed var(--line);
+}
+.wmodel-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.wmodel-pick {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; color: var(--muted);
+}
+.wmodel-pick span { flex: none; }
+.wselect {
+  height: 26px; max-width: 240px;
+  padding: 0 22px 0 8px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-sm);
+  background: var(--surface); color: var(--ink);
+  font: inherit; font-size: 12.5px; cursor: pointer; outline: none;
+}
+.wselect:focus { border-color: var(--accent); }
+.wselect:disabled { opacity: .55; cursor: wait; }
+.wselect.is-effort { max-width: 112px; }
+.wrefresh-btn.is-spinning .i { animation: wspin 1s linear infinite; }
+@keyframes wspin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.wusage-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; }
+.wusage-muted { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.wusage-muted.is-warn { color: var(--warm); }
+.wchip {
+  --tone: var(--accent);
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 21px; padding: 0 7px; border-radius: 999px;
+  background: color-mix(in srgb, var(--tone) 11%, transparent);
+  color: color-mix(in srgb, var(--tone) 82%, var(--ink));
+  font-size: 11.5px; font-weight: 500; font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.wchip.is-plan { --tone: var(--accent); font-weight: 600; }
+.wchip.is-ok { --tone: var(--ok); }
+.wchip.is-warn { --tone: var(--warm); }
+.wchip.is-danger { --tone: var(--danger); }
+.wchip b { font-weight: 600; }
+.wchip-reset { font-style: normal; font-size: 11px; color: var(--muted); }
+.wmeter {
+  width: 34px; height: 5px; border-radius: 999px; overflow: hidden;
+  background: color-mix(in srgb, var(--tone) 20%, transparent);
+}
+.wmeter i { display: block; height: 100%; border-radius: inherit; background: var(--tone); }
+.wmodel-input-row { display: flex; align-items: center; gap: 6px; }
+.wmodel-input-row input { flex: 1; min-width: 0; }
+.wmodel-dialog-hint { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
+.wmodel-dialog-hint:empty { display: none; }

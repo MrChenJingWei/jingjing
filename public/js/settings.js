@@ -122,8 +122,10 @@ function pageMeta(id) {
     }
     case 'pairing': return { meta: '', sum: nativeApp || standalone ? '配对码 · 手机访问地址' : '配对码 · 安装到手机或桌面' };
     case 'status': {
-      const paused = Boolean(state.stats?.paused ?? s.queuePaused);
-      return { meta: paused ? '已暂停' : '', sum: paused ? '调度已暂停' : '服务、队列与日志', tone: paused ? 'warn' : '' };
+      const mode = state.stats?.scheduleMode || s.scheduleMode || ((state.stats?.paused ?? s.queuePaused) ? 'collect' : 'auto');
+      const paused = mode !== 'auto';
+      const label = mode === 'paused' ? '全部暂停' : mode === 'collect' ? '只收不跑' : '';
+      return { meta: label, sum: mode === 'paused' ? '不获取来源任务也不自动执行' : mode === 'collect' ? '获取来源任务，新任务只排队' : '服务、队列与日志', tone: paused ? 'warn' : '' };
     }
     case 'data': return { meta: '', sum: '备份、导出与归档' };
     case 'about': return { meta: `v${state.server?.version || '—'}`, sum: `v${state.server?.version || '—'}` };

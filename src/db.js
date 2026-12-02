@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { DATA_DIR, DB_PATH, DEFAULT_SETTINGS, normalizeProvider, normalizeWorkspaces } from './config.js';
+import { DATA_DIR, DB_PATH, DEFAULT_SETTINGS, normalizeProvider, normalizeScheduleMode, normalizeWorkspaces } from './config.js';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -630,6 +630,8 @@ export function getSettings() {
   const stored = getSetting('config', {});
   const settings = deepMerge(DEFAULT_SETTINGS, stored || {});
   settings.provider = normalizeProvider(settings.provider);
+  settings.scheduleMode = normalizeScheduleMode(settings);
+  settings.queuePaused = settings.scheduleMode !== 'auto';
   return normalizeWorkspaces(settings);
 }
 
@@ -674,7 +676,19 @@ function keepWorkspacePermissions(patch, current) {
 
 export function saveSettings(patch) {
   const current = getSettings();
-  const next = deepMerge(current, keepWorkspacePermissions(patch, current));
+  const normalizedPatch = { ...(patch || {}) };
+  if ('scheduleMode' in normalizedPatch) {
+    const mode = normalizeScheduleMode(normalizedPatch.scheduleMode);
+    normalizedPatch.scheduleMode = mode;
+    normalizedPatch.queuePaused = mode !== 'auto';
+  } else if ('queuePaused' in normalizedPatch) {
+    const paused = Boolean(normalizedPatch.queuePaused);
+    normalizedPatch.queuePaused = paused;
+    normalizedPatch.scheduleMode = paused
+      ? (current.scheduleMode === 'paused' ? 'paused' : 'collect')
+      : 'auto';
+  }
+  const next = deepMerge(current, keepWorkspacePermissions(normalizedPatch, current));
   setSetting('config', next);
   return next;
 }

@@ -38,6 +38,13 @@
       "type": "password",
       "placeholder": "sk-...",
       "help": "只给这个 Worker 用。无头 dsh 只认 DeepSeek 官方 Key，不读「运行模式」那把；留空则用环境变量 DEEPSEEK_API_KEY。"
+    },
+    {
+      "key": "model",
+      "label": "模型",
+      "type": "text",
+      "placeholder": "deepseek-flash（留空用 Harness 默认）",
+      "help": "点右侧刷新获取 Harness 与 DeepSeek 账号可用模型；留空时用 Harness 默认模型。"
     }
   ]
 }
