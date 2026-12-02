@@ -3240,3 +3240,32 @@ html[data-theme="dark"] .live-cat:hover, html[data-theme="dark"] .live-cat.is-op
   margin: 2px 0 4px; font-size: 12.5px; color: var(--accent); white-space: pre-wrap; word-break: break-word;
 }
 .round-jump { margin-left: 8px; font-size: 12px; font-weight: 500; }
+
+/* 批量选择与批量改状态 */
+.batch-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+}
+.batch-bar[hidden] { display: none; }
+.batch-left { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
+.batch-count b { font-variant-numeric: tabular-nums; color: var(--accent); }
+.batch-link { font-size: 12.5px; font-weight: 500; }
+.batch-link:disabled { opacity: .45; cursor: not-allowed; }
+.batch-actions { display: inline-flex; align-items: center; gap: 6px; }
+.tcheck {
+  flex: none;
+  display: grid; place-items: center;
+  width: 18px; height: 18px;
+  border-radius: 5px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--accent-ink);
+  transition: background .12s, border-color .12s;
+}
+.tcheck.is-on { background: var(--accent); border-color: var(--accent); }
+.tcheck .i { width: 12px; height: 12px; stroke-width: 2.6; }
+.task-list.is-batch .trow { cursor: pointer; user-select: none; }
+.trow.is-checked { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent); }

@@ -417,6 +417,68 @@ state.taskGroupBy = readStore(GROUP_BY_KEY, 'status');
 // 维度 -> { key, label }：status 是顶上四块，其他是段头的「只看这一组」。
 state.taskFocus = {};
 let sectionFold = readStore(FOLD_KEY, {});
+// 批量改状态模式：勾选列表中的多张卡一次切换状态。
+let batchMode = false;
+const batchSelected = new Set();
+let lastBatchAnchor = null;
+
+const BATCH_ACTION_LABEL = {
+  completed: '已完成（归档）',
+  held: '只跟踪',
+  cancelled: '停下了',
+  queued: '开始执行 / 重新排队',
+  round_done: '本轮已结束'
+};
+
+function pruneBatchSelection() {
+  if (!batchSelected.size) return;
+  const live = new Set((state.tasks || []).map((t) => t.id));
+  for (const id of [...batchSelected]) {
+    if (!live.has(id)) batchSelected.delete(id);
+  }
+}
+
+function setBatchMode(on) {
+  batchMode = Boolean(on);
+  if (!batchMode) {
+    batchSelected.clear();
+    lastBatchAnchor = null;
+  }
+  renderTaskList();
+}
+
+function renderBatchControls() {
+  pruneBatchSelection();
+  const toggle = $('#batch-toggle');
+  if (toggle) {
+    toggle.classList.toggle('is-on', batchMode);
+    toggle.setAttribute('aria-pressed', String(batchMode));
+    toggle.innerHTML = batchMode
+      ? `完成${batchSelected.size ? `<em>${batchSelected.size}</em>` : ''}`
+      : `${icon('check', 'sm')}批量`;
+  }
+  const bar = $('#task-batch-bar');
+  if (!bar) return;
+  bar.hidden = !batchMode;
+  if (!batchMode) {
+    bar.innerHTML = '';
+    return;
+  }
+  const visible = filteredTasks();
+  const visibleIds = visible.map((t) => t.id);
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => batchSelected.has(id));
+  const count = batchSelected.size;
+  bar.innerHTML = `
+    <div class="batch-left">
+      <span class="batch-count">已选 <b>${count}</b> 项</span>
+      <button type="button" class="link-btn batch-link" data-batch-select="${allVisibleSelected ? 'none' : 'all'}" ${visibleIds.length ? '' : 'disabled'}>${allVisibleSelected ? '清空' : `全选 (${visibleIds.length})`}</button>
+      ${count && !allVisibleSelected ? '<button type="button" class="link-btn batch-link" data-batch-select="none">清空</button>' : ''}
+    </div>
+    <div class="batch-actions">
+      <button type="button" class="btn xs primary" data-batch-action="completed" ${count ? '' : 'disabled'} title="把选中的任务标为已完成并归档">${icon('check', 'sm')}已完成</button>
+      <button type="button" class="btn xs" data-action="batch-status-menu" ${count ? '' : 'disabled'} aria-haspopup="menu">改状态${icon('down', 'sm')}</button>
+    </div>`;
+}
 
 /** 实际生效的分组方式：没开归类时「按归类」退回按状态。 */
 function groupBy() {
@@ -555,12 +617,14 @@ function dragGroupOf(by, group, task) {
   return `${by}:${group.key}:${sec.id}:${sec.rank?.(task) ?? 0}`;
 }
 
-/** 左边是有底色的状态方块，扫一眼颜色就知道是什么情况；标题一行；第二行是标签。支持拖拽排序。 */
+/** 左边是有底色的状态方块，扫一眼颜色就知道是什么情况；标题一行；第二行是标签。支持拖拽排序与批量勾选。 */
 function taskRow(t, { dragGroup = '' } = {}) {
   const prio = priorityMeta(t.priority);
-  const draggable = Boolean(dragGroup);
+  const draggable = !batchMode && Boolean(dragGroup);
+  const checked = batchMode && batchSelected.has(t.id);
   return `
-    <div role="button" tabindex="0" class="trow trow-v2 ${draggable ? 'is-sortable' : ''} ${t.id === state.selectedTaskId && isWide() ? 'is-selected' : ''} ${t.status === 'waiting_approval' ? 'is-waiting' : ''}" data-s="${esc(t.status)}" data-select-task="${esc(t.id)}" ${draggable ? `draggable="true" data-drag-group="${esc(dragGroup)}"` : ''} title="${esc(STATUS_LABEL[t.status] || t.status)}">
+    <div role="button" tabindex="0" class="trow trow-v2 ${draggable ? 'is-sortable' : ''} ${checked ? 'is-checked' : ''} ${!batchMode && t.id === state.selectedTaskId && isWide() ? 'is-selected' : ''} ${t.status === 'waiting_approval' ? 'is-waiting' : ''}" data-s="${esc(t.status)}" data-select-task="${esc(t.id)}" ${draggable ? `draggable="true" data-drag-group="${esc(dragGroup)}"` : ''} ${batchMode ? `aria-pressed="${checked}"` : ''} title="${esc(batchMode ? '点击勾选（Shift+点击可连选）' : STATUS_LABEL[t.status] || t.status)}">
+      ${batchMode ? `<span class="tcheck ${checked ? 'is-on' : ''}" aria-hidden="true">${checked ? icon('check', 'sm') : ''}</span>` : ''}
       ${draggable ? '<span class="trow-grip" aria-hidden="true" title="拖拽调整顺序与优先级">⋮⋮</span>' : ''}
       <span class="tbadge" data-s="${esc(t.status)}"><span class="sdot" data-s="${esc(t.status)}"></span></span>
       <span class="trow-main">
@@ -613,8 +677,9 @@ function groupHead(by, group, folded) {
   const lead = group.glyph ? `<span class="sdot" data-s="${esc(group.glyph)}"></span>`
     : group.badge ? `<i class="tsec-badge">${esc(group.badge)}</i>`
       : group.dot ? `<i class="tsec-dot" data-c="${esc(group.dot)}"></i>` : '';
-  const queued = by === 'status' && group.key === 'doing' ? (state.tasks || []).filter((t) => t.status === 'queued').length : 0;
+  const queued = !batchMode && by === 'status' && group.key === 'doing' ? (state.tasks || []).filter((t) => t.status === 'queued').length : 0;
   const focused = state.taskFocus[by]?.key === group.key;
+  const allSectionChecked = batchMode && group.list.length > 0 && group.list.every((t) => batchSelected.has(t.id));
   return `
     <div class="tsec-head" data-tone="${esc(group.tone || '')}">
       <button type="button" class="tsec-toggle" data-fold-section="${esc(group.key)}" aria-expanded="${!folded}">
@@ -622,8 +687,9 @@ function groupHead(by, group, folded) {
         ${group.hint ? `<small>${esc(group.hint)}</small>` : ''}
       </button>
       ${by === 'status' ? categoryDots(group.list) : statusDots(group.list)}
+      ${batchMode && group.list.length ? `<button type="button" class="tsec-act" data-batch-section="${esc(group.key)}">${allSectionChecked ? '取消本段' : '全选本段'}</button>` : ''}
       ${queued ? `<button type="button" class="tsec-act" data-action="hold-all-queued" title="把排队中的 ${queued} 个任务转为只跟踪：不执行，只看状态">排队的都只跟踪</button>` : ''}
-      ${by !== 'status' && !focused ? `<button type="button" class="tsec-focus" data-focus-group="${esc(group.key)}" data-focus-label="${esc(group.label)}" title="只看这一组">${icon('filter', 'sm')}</button>` : ''}
+      ${!batchMode && by !== 'status' && !focused ? `<button type="button" class="tsec-focus" data-focus-group="${esc(group.key)}" data-focus-label="${esc(group.label)}" title="只看这一组">${icon('filter', 'sm')}</button>` : ''}
     </div>`;
 }
 
@@ -657,9 +723,11 @@ export function renderTaskList() {
   // 「按归类」沿用 classify.js 的渲染，它看 state.taskView。
   state.taskView = groupBy() === 'category' ? 'grouped' : 'flat';
   renderToolbar();
+  renderBatchControls();
   renderQueueInfo();
   const box = $('#task-list');
   if (!box) return;
+  box.classList.toggle('is-batch', batchMode);
   const tasks = filteredTasks();
   const tiles = state.tasks.length ? overviewTiles() : '';
   if (!tasks.length) {
@@ -1907,6 +1975,9 @@ document.addEventListener('click', async (event) => {
     const data = detailCache.get(id);
     if (data) renderDetail(data, el.closest('#drawer') ? 'drawer' : 'pane');
   }
+  else if (action === 'batch-status-menu') {
+    batchStatusMenu(el);
+  }
   else if (action === 'learn-task') learnTask(el);
   else if (action === 'copy-result') {
     const cached = detailCache.get(id);
@@ -1919,19 +1990,111 @@ document.addEventListener('click', async (event) => {
   }
 });
 
+function toggleBatchItem(id, { range = false } = {}) {
+  const want = !batchSelected.has(id);
+  if (range && lastBatchAnchor) {
+    const ids = $$('#task-list [data-select-task]').map((el) => el.dataset.selectTask);
+    const a = ids.indexOf(lastBatchAnchor);
+    const b = ids.indexOf(id);
+    if (a >= 0 && b >= 0) {
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      for (let i = lo; i <= hi; i += 1) {
+        if (want) batchSelected.add(ids[i]);
+        else batchSelected.delete(ids[i]);
+      }
+      lastBatchAnchor = id;
+      renderTaskList();
+      return;
+    }
+  }
+  if (want) batchSelected.add(id);
+  else batchSelected.delete(id);
+  lastBatchAnchor = id;
+  renderTaskList();
+}
+
+function batchStatusMenu(anchor) {
+  const n = batchSelected.size;
+  if (!n) return;
+  openMenu(anchor, [
+    { heading: `将已选的 ${n} 个任务改为` },
+    { label: '已完成（归档）', icon: 'check', onSelect: () => applyBatchStatus('completed') },
+    { label: '转为只跟踪（不执行）', icon: 'pause', onSelect: () => applyBatchStatus('held') },
+    { label: '停下了（停止）', icon: 'stop', onSelect: () => applyBatchStatus('cancelled') },
+    { label: '开始执行 / 重新排队', icon: 'play', onSelect: () => applyBatchStatus('queued') },
+    { label: '本轮已结束（清除等待标记）', icon: 'refresh', onSelect: () => applyBatchStatus('round_done') }
+  ], { align: 'end' });
+}
+
+async function applyBatchStatus(action) {
+  const ids = [...batchSelected];
+  if (!ids.length) {
+    toast('先勾选至少一个任务。');
+    return;
+  }
+  if (action === 'cancelled') {
+    const runningCount = ids.filter((id) => taskById(id)?.status === 'running').length;
+    if (runningCount) {
+      const ok = await ask({
+        title: `停止选中的 ${ids.length} 个任务？`,
+        message: `其中有 ${runningCount} 个正在执行，会被立即中止。`,
+        okText: '批量停止',
+        danger: true
+      });
+      if (!ok) return;
+    }
+  }
+  try {
+    const data = await api('/api/tasks/batch-status', { method: 'POST', body: { ids, action } });
+    if (data.stats) state.stats = { ...state.stats, ...data.stats };
+    for (const task of data.updated || []) {
+      if (task.archived) removeTask(task.id);
+      else upsertTask(task);
+      batchSelected.delete(task.id);
+    }
+    changed('tasks', 'stats');
+    if (state.selectedTaskId && (data.updated || []).some((t) => t.id === state.selectedTaskId && !t.archived)) {
+      refreshTaskDetail(state.selectedTaskId);
+    }
+    const label = BATCH_ACTION_LABEL[action] || action;
+    if (data.count > 0) {
+      if (!batchSelected.size) batchMode = false;
+      renderTaskList();
+      const skipNote = data.skippedCount
+        ? `（跳过 ${data.skippedCount} 个${data.skipped?.[0]?.reason ? `：${data.skipped[0].reason}` : ''}）`
+        : '';
+      toast(`已将 ${data.count} 个任务改为「${label}」${skipNote}。`, 3600);
+    } else {
+      renderTaskList();
+      const why = data.skipped?.[0]?.reason || '没有符合条件的任务';
+      toast(`未修改任何任务（${why}）。`, 3600);
+    }
+  } catch (err) {
+    toast(err.message, 4000);
+  }
+}
+
 $('#task-list')?.addEventListener('click', (event) => {
   const row = event.target.closest('[data-select-task]');
   if (!row) return;
+  if (batchMode) {
+    toggleBatchItem(row.dataset.selectTask, { range: event.shiftKey });
+    return;
+  }
   if (isWide()) selectTask(row.dataset.selectTask);
   else openDrawer(row.dataset.selectTask);
 });
 
-// 列表里上下键切换任务，回车 / 空格打开。
+// 列表里上下键切换任务，回车 / 空格打开（批量模式下切换勾选）。
 $('#task-list')?.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' || event.key === ' ') {
     const row = event.target.closest?.('[data-select-task]');
     if (row) {
       event.preventDefault();
+      if (batchMode) {
+        toggleBatchItem(row.dataset.selectTask, { range: event.shiftKey });
+        return;
+      }
       if (isWide()) selectTask(row.dataset.selectTask);
       else openDrawer(row.dataset.selectTask);
       return;
@@ -1944,7 +2107,7 @@ $('#task-list')?.addEventListener('keydown', (event) => {
   if (next) {
     event.preventDefault();
     next.focus();
-    if (isWide()) selectTask(next.dataset.selectTask);
+    if (!batchMode && isWide()) selectTask(next.dataset.selectTask);
   }
 });
 
@@ -2110,7 +2273,46 @@ $('#task-list')?.addEventListener('click', (event) => {
     renderTaskList();
     return;
   }
+  const batchSec = event.target.closest('[data-batch-section]');
+  if (batchSec) {
+    const by = groupBy();
+    const key = batchSec.dataset.batchSection;
+    const group = dimension(by).bucket(filteredTasks()).find((item) => item.key === key);
+    if (group?.list?.length) {
+      const allOn = group.list.every((t) => batchSelected.has(t.id));
+      for (const t of group.list) {
+        if (allOn) batchSelected.delete(t.id);
+        else batchSelected.add(t.id);
+      }
+      renderTaskList();
+    }
+    return;
+  }
   if (event.target.closest('[data-action="hold-all-queued"]')) holdAllQueued();
+});
+
+$('#batch-toggle')?.addEventListener('click', () => setBatchMode(!batchMode));
+
+$('#task-batch-bar')?.addEventListener('click', (event) => {
+  const sel = event.target.closest('[data-batch-select]');
+  if (sel) {
+    if (sel.dataset.batchSelect === 'all') {
+      for (const t of filteredTasks()) batchSelected.add(t.id);
+    } else {
+      batchSelected.clear();
+      lastBatchAnchor = null;
+    }
+    renderTaskList();
+    return;
+  }
+  const act = event.target.closest('[data-batch-action]');
+  if (act) applyBatchStatus(act.dataset.batchAction);
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && batchMode && state.view === 'tasks' && !state.drawerTaskId && !document.querySelector('dialog[open]')) {
+    setBatchMode(false);
+  }
 });
 
 $('#task-groupby')?.addEventListener('click', (event) => {

@@ -424,6 +424,13 @@ async function handleRequest(req, res) {
       return json(res, 200, { count, stats: scheduler.stats() });
     }
 
+    // 批量修改任务状态（已完成归档 / 只跟踪 / 停下 / 重新排队 / 本轮已结束）。
+    if (req.method === 'POST' && pathname === '/api/tasks/batch-status') {
+      const body = await readBody(req);
+      const result = scheduler.batchStatus(body.ids, body.action, { by: 'web' });
+      return json(res, 200, result);
+    }
+
     // 拖拽调整任务顺序与优先级：写回 sort_order（以及拖动的任务的 priority）。
     if (req.method === 'PUT' && pathname === '/api/tasks/order') {
       const body = await readBody(req);

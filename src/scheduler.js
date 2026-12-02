@@ -1567,6 +1567,87 @@ export function holdQueued({ by = 'user' } = {}) {
   return held.length;
 }
 
+const BATCH_ACTIONS = new Set(['completed', 'held', 'cancelled', 'queued', 'round_done']);
+
+/**
+ * 批量修改任务状态：
+ * - completed：标为已完成并归档（支持 done / failed / cancelled / held）；
+ * - held：转为只跟踪（非 running）；
+ * - cancelled：停下（进行中或只跟踪）；
+ * - queued：开始执行 / 重新排队（只跟踪或已结束/停下/失败）；
+ * - round_done：恢复为「本轮已结束」（清除 done 任务上的等待结论）。
+ * 不满足条件或已处于目标状态的单条会跳过并说明原因，不中断整批操作。
+ */
+export function batchStatus(ids = [], action, { by = 'user' } = {}) {
+  if (!BATCH_ACTIONS.has(action)) {
+    throw Object.assign(new Error('不支持的批量状态操作'), { statusCode: 400 });
+  }
+  const unique = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id || '').trim()).filter(Boolean))].slice(0, 200);
+  if (!unique.length) {
+    throw Object.assign(new Error('先勾选至少一个任务'), { statusCode: 400 });
+  }
+  const updated = [];
+  const skipped = [];
+  for (const id of unique) {
+    const task = getTask(id);
+    if (!task) {
+      skipped.push({ id, title: '', reason: '任务不存在' });
+      continue;
+    }
+    try {
+      if (action === 'completed') {
+        if (!['done', 'failed', 'cancelled', 'held'].includes(task.status)) {
+          skipped.push({ id, title: task.title, reason: '还在进行中，先停止再标完成' });
+          continue;
+        }
+        if (task.archived && task.outcome === 'completed') {
+          skipped.push({ id, title: task.title, reason: '已经是已完成（已归档）' });
+          continue;
+        }
+        updated.push(updateTask(id, { outcome: 'completed' }));
+      } else if (action === 'held') {
+        if (task.status === 'running') {
+          skipped.push({ id, title: task.title, reason: '正在执行，先停止' });
+          continue;
+        }
+        if (task.status === 'held' && !task.archived) {
+          skipped.push({ id, title: task.title, reason: '已经是只跟踪' });
+          continue;
+        }
+        updated.push(holdTask(id, { by }));
+      } else if (action === 'cancelled') {
+        if (['done', 'failed', 'cancelled'].includes(task.status)) {
+          skipped.push({ id, title: task.title, reason: '任务已结束' });
+          continue;
+        }
+        updated.push(cancel(id, '批量停止'));
+      } else if (action === 'queued') {
+        if (task.status === 'held') {
+          updated.push(releaseTask(id, { by }));
+        } else if (['done', 'failed', 'cancelled'].includes(task.status)) {
+          updated.push(retryTask(id));
+        } else {
+          const reason = task.status === 'running' ? '正在执行' : task.status === 'queued' ? '已在排队' : '正在等你拍板';
+          skipped.push({ id, title: task.title, reason });
+        }
+      } else if (action === 'round_done') {
+        if (task.status !== 'done') {
+          skipped.push({ id, title: task.title, reason: '只有做完一轮的任务可设为本轮已结束' });
+          continue;
+        }
+        if (!task.outcome && !task.archived) {
+          skipped.push({ id, title: task.title, reason: '已经是本轮已结束' });
+          continue;
+        }
+        updated.push(updateTask(id, { outcome: null }));
+      }
+    } catch (err) {
+      skipped.push({ id, title: task.title, reason: err.message });
+    }
+  }
+  return { updated, skipped, count: updated.length, skippedCount: skipped.length, stats: stats() };
+}
+
 /** 只跟踪的任务交给 Worker 去做：回到排队，结果、会话这些都留着。 */
 export function releaseTask(taskId, { by = 'user' } = {}) {
   const task = getTask(taskId);

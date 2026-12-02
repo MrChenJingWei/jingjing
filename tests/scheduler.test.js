@@ -538,3 +538,67 @@ test('每轮结果保存与查询：多轮接着做、拍板续跑、执行中�
   assert.equal(legacyRounds[2].note, '拍板：方案 A');
   assert.equal(legacyRounds[2].result, '第 3 轮结果：已按方案 A 写完代码并跑通测试。');
 });
+
+test('批量改状态：支持已完成归档、只跟踪、停下、重新排队、本轮已结束，不合规项自动跳过', async () => {
+  const { saveSettings } = await import('../src/db.js');
+  const calls = gatedWorker('gate-batch', { concurrency: 1 });
+  saveSettings({ queuePaused: true });
+  try {
+    const tDone = scheduler.createTask({ title: '已跑完', prompt: 'x', worker: 'gate-batch' });
+    const tHeld = scheduler.createTask({ title: '只跟踪', prompt: 'x', worker: 'gate-batch', held: true });
+    const tCancel = scheduler.createTask({ title: '停下了', prompt: 'x', worker: 'gate-batch', held: true });
+    const tQueued = scheduler.createTask({ title: '排队中', prompt: 'x', worker: 'gate-batch' });
+
+    // 让 tDone 跑完一轮且带上 proposed 结论
+    scheduler.startTask(tDone.id);
+    await waitFor(() => calls.length === 1, 'tDone 开始');
+    calls[0].release({ status: 'done', summary: '方案待定', outcome: 'proposed' });
+    await waitFor(() => status(tDone.id) === 'done', 'tDone 结束');
+    assert.equal(scheduler.getTask(tDone.id).outcome, 'proposed');
+
+    scheduler.cancel(tCancel.id);
+    assert.equal(status(tCancel.id), 'cancelled');
+
+    // 校验非法参数
+    assert.throws(() => scheduler.batchStatus([tDone.id], 'unknown'), /不支持/);
+    assert.throws(() => scheduler.batchStatus([], 'completed'), /至少一个/);
+
+    // 批量清除等待结论 -> 本轮已结束（只对 done 生效，其余自动跳过）
+    const rRound = scheduler.batchStatus([tDone.id, tHeld.id], 'round_done');
+    assert.equal(rRound.count, 1);
+    assert.equal(rRound.skippedCount, 1);
+    assert.equal(scheduler.getTask(tDone.id).outcome, null);
+
+    // 批量标已完成（归档）：done / held / cancelled 成功并移出任务列表，queued 跳过
+    const rComplete = scheduler.batchStatus([tDone.id, tHeld.id, tCancel.id, tQueued.id], 'completed');
+    assert.equal(rComplete.count, 3);
+    assert.equal(rComplete.skippedCount, 1);
+    assert.equal(rComplete.skipped[0].id, tQueued.id);
+    const activeIds = scheduler.listTasks({ limit: 200 }).map((t) => t.id);
+    assert.ok(!activeIds.includes(tDone.id));
+    assert.ok(!activeIds.includes(tHeld.id));
+    assert.ok(!activeIds.includes(tCancel.id));
+    assert.ok(activeIds.includes(tQueued.id));
+
+    // 批量转为只跟踪：排队中 + 已归档的都能转回只跟踪并回到活跃列表
+    const rHeld = scheduler.batchStatus([tQueued.id, tCancel.id], 'held');
+    assert.equal(rHeld.count, 2);
+    assert.equal(status(tQueued.id), 'held');
+    assert.equal(status(tCancel.id), 'held');
+    assert.equal(scheduler.getTask(tCancel.id).archived, false);
+
+    // 批量重新排队（开始执行）：只跟踪 -> queued
+    const rQueued = scheduler.batchStatus([tQueued.id, tCancel.id], 'queued');
+    assert.equal(rQueued.count, 2);
+    assert.equal(status(tQueued.id), 'queued');
+    assert.equal(status(tCancel.id), 'queued');
+
+    // 批量停下：queued -> cancelled
+    const rCancelled = scheduler.batchStatus([tQueued.id, tCancel.id], 'cancelled');
+    assert.equal(rCancelled.count, 2);
+    assert.equal(status(tQueued.id), 'cancelled');
+    assert.equal(status(tCancel.id), 'cancelled');
+  } finally {
+    saveSettings({ queuePaused: false });
+  }
+});

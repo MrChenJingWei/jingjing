@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/style.css?v=20261201-4" />
+  <link rel="stylesheet" href="/style.css?v=20261201-5" />
   <script>
     // 首帧前定好深浅色，避免先白后黑闪一下。
     try {
@@ -160,7 +160,9 @@
                   <svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4-4"/></svg>
                   <input id="task-search" type="search" placeholder="搜索标题或指令" autocomplete="off" />
                 </label>
+                <button type="button" class="tool-btn" id="batch-toggle" title="批量选择任务并修改状态" aria-pressed="false">批量</button>
               </div>
+              <div class="batch-bar" id="task-batch-bar" hidden></div>
               <div class="groupby" id="task-groupby" role="tablist" aria-label="分组方式"></div>
               <div class="focus-bar" id="task-focus" hidden></div>
             </div>
@@ -705,6 +707,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/app.js?v=20261201-4"></script>
+  <script type="module" src="/app.js?v=20261201-5"></script>
 </body>
 </html>
